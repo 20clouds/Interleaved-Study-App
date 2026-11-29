@@ -12,7 +12,7 @@ use crate::{importer, keys, provider, routine, rx};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use crate::host::{confirm, pick, Pick};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn s(a: &[Value], i: usize) -> String { a.get(i).and_then(|x| x.as_str()).unwrap_or("").to_string() }
 fn opt_s(a: &[Value], i: usize) -> Option<String> { a.get(i).and_then(|x| x.as_str()).map(|x| x.to_string()) }
@@ -437,6 +437,7 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
                     let _ = std::fs::remove_file(&copy);
                     return Ok(json!({ "ok": false, "error": format!("Nothing was changed: a safety copy of the current data could not be saved first ({e}).") }));
                 }
+                prune_restore_copies(&app.data_dir, KEEP_RESTORE_COPIES);
                 c.queue_cancel(|_| true);
                 // Where keys are sent is this machine's choice, never a backup's.
                 let keep = json!({ "ai": { "baseUrls": c.settings_raw["ai"]["baseUrls"], "routine": c.settings_raw["ai"]["routine"] } });
@@ -462,3 +463,47 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
 
 #[allow(dead_code)]
 fn _settings_used() -> &'static str { settings::ROUTINE_MODEL }
+
+/// Restore safety copies kept next to the library. Older ones are deleted: each is a full copy of the library, so
+/// keeping them all would grow without end and keep data the person has since deleted.
+const KEEP_RESTORE_COPIES: usize = 3;
+
+/// Deletes all but the `keep` newest `before-restore-<ms>.json` files in `dir`. Only plain files whose name is
+/// exactly that pattern are touched, so nothing else in the folder can be removed by mistake.
+fn prune_restore_copies(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut copies: Vec<(u64, PathBuf)> = entries.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name();
+            let ms = name.to_str()?.strip_prefix("before-restore-")?.strip_suffix(".json")?;
+            if ms.is_empty() || !ms.bytes().all(|b| b.is_ascii_digit()) { return None }
+            Some((ms.parse().ok()?, e.path()))
+        })
+        .collect();
+    copies.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in copies.into_iter().skip(keep) { let _ = std::fs::remove_file(path); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prune_restore_copies;
+
+    #[test]
+    fn keeps_only_the_newest_restore_copies() {
+        let dir = std::env::temp_dir().join(format!("is-prune-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 900 is older than 1000 even though it sorts later as text.
+        for name in ["before-restore-900.json", "before-restore-1000.json", "before-restore-2000.json", "before-restore-3000.json",
+                     "before-restore-.json", "before-restore-12x.json", "before-restore-5.json.bak", "study.sqlite"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        std::fs::create_dir(dir.join("before-restore-1.json")).unwrap();
+        prune_restore_copies(&dir, 2);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["before-restore-.json", "before-restore-1.json", "before-restore-12x.json", "before-restore-2000.json",
+                          "before-restore-3000.json", "before-restore-5.json.bak", "study.sqlite"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

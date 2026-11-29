@@ -7,15 +7,13 @@ more urgent it finds), fixes it, and updates this file.
 
 ## Next up
 
-1. **Old restore copies are never cleaned up** (`engine/src/commands.rs`, `importBackup`). Every restore writes a
-   full `before-restore-<time>.json` copy of the library next to the database, and nothing ever deletes these copies.
-   They keep growing on disk, and they keep data the person has since deleted. Plan: keep only the newest few copies
-   and say so in the README.
-2. **Restoring a backup reads the whole file into memory with no size limit** (`engine/src/commands.rs`,
+1. **Restoring a backup reads the whole file into memory with no size limit** (`engine/src/commands.rs`,
    `importBackup`). A huge or wrong file picked by mistake can use up the Mac's memory. Plan: limit the read the way
    the deadline import does with `MAX_SHEET_FILE_BYTES`, with a limit generous enough for real libraries.
-3. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
+2. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
    warning for `settings::ROUTINE_MODEL`, which `routine.rs` already uses. Delete it.
+3. **Dev bridge trusts any `Content-Length`** (`engine/src/devbridge.rs`, debug builds only). A local client can
+   claim a huge body and the bridge keeps reading it into memory. Plan: refuse bodies over a few MB with `413`.
 
 ## Not checked yet
 
@@ -24,4 +22,6 @@ more urgent it finds), fixes it, and updates this file.
 
 ## Done
 
+- 2026-11-29: Restore keeps only the three newest `before-restore-<time>.json` safety copies and deletes older
+  ones, so they no longer grow without end or keep deleted data.
 - 2026-11-29: Backup restore no longer replaces the data when its safety copy could not be saved (`aaab088`).

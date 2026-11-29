@@ -104,7 +104,7 @@ Changing a provider's base URL to an unofficial host asks for confirmation first
   Keychain access again after a rebuild.
 - **Backups:** File > Export Backup writes one JSON file with everything except keys. Restoring first saves a
   `before-restore-<time>.json` copy next to the library (if that copy cannot be saved, nothing is replaced) and
-  keeps this Mac's keys and provider setup.
+  keeps this Mac's keys and provider setup. Only the three newest of these copies are kept; older ones are deleted.
 
 ## Keyboard shortcuts
 
