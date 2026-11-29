@@ -430,9 +430,14 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
             if !ok { return DONE }
             {
                 let mut c = app.lock();
+                // The current data is replaced only once its safety copy is on disk: a full disk or an unwritable
+                // folder would otherwise lose everything. A copy cut short is removed so it is never mistaken for one.
+                let copy = app.data_dir.join(format!("before-restore-{}.json", now_ms() as i64));
+                if let Err(e) = std::fs::write(&copy, c.store.dump().to_string()) {
+                    let _ = std::fs::remove_file(&copy);
+                    return Ok(json!({ "ok": false, "error": format!("Nothing was changed: a safety copy of the current data could not be saved first ({e}).") }));
+                }
                 c.queue_cancel(|_| true);
-                // Keep a safety copy of the current data next to the store
-                let _ = std::fs::write(app.data_dir.join(format!("before-restore-{}.json", now_ms() as i64)), c.store.dump().to_string());
                 // Where keys are sent is this machine's choice, never a backup's.
                 let keep = json!({ "ai": { "baseUrls": c.settings_raw["ai"]["baseUrls"], "routine": c.settings_raw["ai"]["routine"] } });
                 c.store.restore(&data);

@@ -103,7 +103,8 @@ Changing a provider's base URL to an unofficial host asks for confirmation first
   never written to the database, a backup or this repository. Because the build is ad-hoc signed, macOS may ask for
   Keychain access again after a rebuild.
 - **Backups:** File > Export Backup writes one JSON file with everything except keys. Restoring first saves a
-  `before-restore-<time>.json` copy next to the library and keeps this Mac's keys and provider setup.
+  `before-restore-<time>.json` copy next to the library (if that copy cannot be saved, nothing is replaced) and
+  keeps this Mac's keys and provider setup.
 
 ## Keyboard shortcuts
 
