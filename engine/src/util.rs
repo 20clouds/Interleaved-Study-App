@@ -53,6 +53,20 @@ pub fn add_time(t: f64, amount: f64, unit: &str) -> f64 {
     }
 }
 
+/// A file the person picked, read whole but never past `max` bytes: only a regular file (a pipe or device could
+/// block or never end), refused when it is larger. The size is checked again while reading, since the file can grow.
+pub fn read_file_capped(file: &std::path::Path, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let too_big = || format!("This file is larger than {} MB.", max / 1_048_576);
+    let md = std::fs::metadata(file).map_err(|e| format!("Could not read the file: {e}"))?;
+    if !md.is_file() { return Err("This is not a regular file.".into()) }
+    if md.len() > max { return Err(too_big()) }
+    let mut buf = Vec::with_capacity(md.len() as usize);
+    std::fs::File::open(file).and_then(|f| f.take(max + 1).read_to_end(&mut buf)).map_err(|e| format!("Could not read the file: {e}"))?;
+    if buf.len() as u64 > max { return Err(too_big()) }
+    Ok(buf)
+}
+
 pub fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
     v.max(lo).min(hi)
 }
@@ -179,6 +193,19 @@ pub fn fmt_clock(ms: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_reads_refuse_large_files_and_non_files() {
+        let dir = std::env::temp_dir().join(format!("is-capped-{}", uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("backup.json");
+        std::fs::write(&f, vec![b'x'; 2 * 1_048_576]).unwrap();
+        assert_eq!(read_file_capped(&f, 2 * 1_048_576).unwrap().len(), 2 * 1_048_576);
+        assert_eq!(read_file_capped(&f, 1_048_576).unwrap_err(), "This file is larger than 1 MB.");
+        assert_eq!(read_file_capped(&dir, 1_048_576).unwrap_err(), "This is not a regular file.");
+        assert!(read_file_capped(&dir.join("missing.json"), 1_048_576).unwrap_err().starts_with("Could not read the file"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn course_codes() {

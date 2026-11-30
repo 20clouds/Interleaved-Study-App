@@ -7,13 +7,12 @@ more urgent it finds), fixes it, and updates this file.
 
 ## Next up
 
-1. **Restoring a backup reads the whole file into memory with no size limit** (`engine/src/commands.rs`,
-   `importBackup`). A huge or wrong file picked by mistake can use up the Mac's memory. Plan: limit the read the way
-   the deadline import does with `MAX_SHEET_FILE_BYTES`, with a limit generous enough for real libraries.
-2. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
+1. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
    warning for `settings::ROUTINE_MODEL`, which `routine.rs` already uses. Delete it.
-3. **Dev bridge trusts any `Content-Length`** (`engine/src/devbridge.rs`, debug builds only). A local client can
+2. **Dev bridge trusts any `Content-Length`** (`engine/src/devbridge.rs`, debug builds only). A local client can
    claim a huge body and the bridge keeps reading it into memory. Plan: refuse bodies over a few MB with `413`.
+3. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
+   `sort_unstable_by` that should be `sort_unstable_by_key` in `commands.rs`. Small, but fix them so new warnings stand out.
 
 ## Not checked yet
 
@@ -22,6 +21,8 @@ more urgent it finds), fixes it, and updates this file.
 
 ## Done
 
+- 2026-11-30: Restoring a backup reads at most 512 MB, only from a regular file, and off the async threads. The two
+  copies of the capped file read (lesson import, deadline sheets) became one `util::read_file_capped`.
 - 2026-11-29: Restore keeps only the three newest `before-restore-<time>.json` safety copies and deletes older
   ones, so they no longer grow without end or keep deleted data.
 - 2026-11-29: Backup restore no longer replaces the data when its safety copy could not be saved (`aaab088`).

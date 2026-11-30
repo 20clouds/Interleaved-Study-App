@@ -420,9 +420,14 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
         }
         "importBackup" => {
             let Some(path) = pick(Pick::Backup).await.into_iter().next() else { return DONE };
-            let data: Value = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
+            // Read and parsed off the async threads; a wrong or hostile file is refused by size before it is read.
+            let read = tokio::task::spawn_blocking(move || {
+                let bytes = crate::util::read_file_capped(&path, MAX_BACKUP_BYTES)?;
+                serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("Not a readable JSON file: {e}"))
+            }).await.map_err(|e| e.to_string())?;
+            let data = match read {
                 Ok(v) => v,
-                Err(e) => return Ok(json!({ "ok": false, "error": format!("Not a readable JSON file: {e}") })),
+                Err(e) => return Ok(json!({ "ok": false, "error": e })),
             };
             if data["app"] != "interleaved-study" || !data["colls"].is_object() { return Ok(json!({ "ok": false, "error": "This file is not an Interleaved Study backup." })) }
             let ok = confirm("Replace all current data with this backup?".into(),
@@ -463,6 +468,10 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
 
 #[allow(dead_code)]
 fn _settings_used() -> &'static str { settings::ROUTINE_MODEL }
+
+/// The largest backup a restore reads. Each lesson's text is capped (`MAX_READ_CHARS`), so a real library of several
+/// hundred lessons stays far below this; the limit only stops a huge file picked by mistake from using up memory.
+const MAX_BACKUP_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Restore safety copies kept next to the library. Older ones are deleted: each is a full copy of the library, so
 /// keeping them all would grow without end and keep data the person has since deleted.

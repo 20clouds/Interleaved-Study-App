@@ -121,21 +121,11 @@ pub struct FileInfo {
 
 /// Read a file once, into a buffer no larger than the import limit. Only regular files: a device or a pipe named
 /// like a lesson reports no size and would never end.
-fn read_capped(file: &Path) -> Result<Vec<u8>, String> {
-    let md = std::fs::metadata(file).map_err(|e| e.to_string())?;
-    if !md.is_file() { return Err("This is not a regular file.".into()) }
-    if md.len() > MAX_FILE_BYTES { return Err("This file is larger than 60 MB.".into()) }
-    let mut buf = Vec::with_capacity(md.len() as usize);
-    std::fs::File::open(file).and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf)).map_err(|e| e.to_string())?;
-    if buf.len() as u64 > MAX_FILE_BYTES { return Err("This file is larger than 60 MB.".into()) }
-    Ok(buf)
-}
-
 /// The text the Mac can read from a file (empty for a picture or a scanned PDF), a best-effort note, and the file.
 pub fn read_document(file: &Path) -> Result<(String, Option<&'static str>, FileInfo), String> {
     let ext = ext_of(file);
     if !PICK_EXT.contains(&ext.as_str()) { return Err(format!("Unsupported file type .{ext}. Use PDF, Word, Markdown, text or a picture.")) }
-    let bytes = read_capped(file)?;
+    let bytes = crate::util::read_file_capped(file, MAX_FILE_BYTES)?;
     let mut info = FileInfo { hash: crate::files::sha256_bytes(&bytes), bytes: bytes.len() as i64, pages: None, genuine: crate::files::magic_ok(&ext, &bytes) };
     let (text, note) = match ext.as_str() {
         e if TEXT_EXT.contains(&e) => (String::from_utf8_lossy(&bytes).to_string(), None),

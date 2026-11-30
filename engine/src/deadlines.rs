@@ -186,19 +186,6 @@ const MAX_SHEETS: usize = 50;
 const MAX_ROWS: usize = 5000;
 const MAX_COLS: u32 = 200;
 
-/// The file as one buffer, read once: only a regular file, never more than the limit.
-fn read_sheet_file(file: &Path) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let too_big = || format!("This spreadsheet is larger than {} MB.", MAX_SHEET_FILE_BYTES / 1_048_576);
-    let md = std::fs::metadata(file).map_err(|e| format!("Could not read the file: {e}"))?;
-    if !md.is_file() { return Err("This is not a regular file.".into()) }
-    if md.len() > MAX_SHEET_FILE_BYTES { return Err(too_big()) }
-    let mut buf = Vec::with_capacity(md.len() as usize);
-    std::fs::File::open(file).and_then(|f| f.take(MAX_SHEET_FILE_BYTES + 1).read_to_end(&mut buf)).map_err(|e| format!("Could not read the file: {e}"))?;
-    if buf.len() as u64 > MAX_SHEET_FILE_BYTES { return Err(too_big()) }
-    Ok(buf)
-}
-
 /// Whether an .xlsx unzips to a sane size. The zip reader refuses any entry that inflates past its declared size, so
 /// the declared sizes are a real bound on what calamine can be made to hold.
 fn unzipped_ok(bytes: &[u8]) -> Result<(), String> {
@@ -261,7 +248,7 @@ pub fn read_sheets(file: &Path) -> Result<Vec<Sheet>, String> {
     use calamine::Reader;
     let ext = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if ext != "csv" && ext != "xlsx" { return Err("Use an .xlsx or .csv file. Save older .xls files as .xlsx first.".into()) }
-    let bytes = read_sheet_file(file)?;
+    let bytes = crate::util::read_file_capped(file, MAX_SHEET_FILE_BYTES)?;
     if ext == "csv" {
         let mut rd = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(bytes.as_slice());
         let mut rows = SparseRows::default();
