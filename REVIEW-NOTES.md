@@ -9,10 +9,11 @@ more urgent it finds), fixes it, and updates this file.
 
 1. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
    warning for `settings::ROUTINE_MODEL`, which `routine.rs` already uses. Delete it.
-2. **Dev bridge trusts any `Content-Length`** (`engine/src/devbridge.rs`, debug builds only). A local client can
-   claim a huge body and the bridge keeps reading it into memory. Plan: refuse bodies over a few MB with `413`.
-3. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
+2. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
    `sort_unstable_by` that should be `sort_unstable_by_key` in `commands.rs`. Small, but fix them so new warnings stand out.
+3. **Dev bridge has no read timeout** (`engine/src/devbridge.rs`, debug builds only). A local client that opens a
+   connection and never finishes its request holds a task open forever. Plan: wrap the head and body reads in a
+   `tokio::time::timeout` of about 30 seconds.
 
 ## Not checked yet
 
@@ -21,6 +22,9 @@ more urgent it finds), fixes it, and updates this file.
 
 ## Done
 
+- 2026-12-01: The debug-only dev bridge refuses a request whose `Content-Length` is over 8 MB or not a number with
+  `413` before reading it, instead of reading whatever size the client claimed into memory. It also parses only the
+  declared body, not any bytes sent after it.
 - 2026-11-30: Restoring a backup reads at most 512 MB, only from a regular file, and off the async threads. The two
   copies of the capped file read (lesson import, deadline sheets) became one `util::read_file_capped`.
 - 2026-11-29: Restore keeps only the three newest `before-restore-<time>.json` safety copies and deletes older

@@ -29,6 +29,16 @@ fn allowed(head: &str, port: u16) -> bool {
     host_ok
 }
 
+/// No `api` call needs more than a few kilobytes, so a body over this is refused before it is read.
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// The request's `Content-Length` (0 when absent), or None when it is over `MAX_BODY` or not a number: the
+/// bridge reads the body into memory, so it must not take a client's word for any size.
+fn body_len(head: &str) -> Option<usize> {
+    let Some(v) = head.lines().skip(1).find_map(|l| l.split_once(':').filter(|(n, _)| n.trim().eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim())) else { return Some(0) };
+    v.parse::<usize>().ok().filter(|&n| n <= MAX_BODY)
+}
+
 pub fn start(app: AppRef) {
     let Some(port) = std::env::var("INTERLEAVED_STUDY_DEV_PORT").ok().and_then(|p| p.parse::<u16>().ok()) else { return };
     let (tx, _) = broadcast::channel(256);
@@ -59,13 +69,16 @@ pub fn start(app: AppRef) {
                         if sock.write_all(format!("data: {msg}\n\n").as_bytes()).await.is_err() { return }
                     }
                 } else if first.starts_with("POST /api") {
-                    let len = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                    let Some(len) = body_len(&head) else {
+                        let _ = sock.write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n").await;
+                        return;
+                    };
                     while buf.len() < head_end + len {
                         let Ok(n) = sock.read(&mut tmp).await else { return };
                         if n == 0 { break }
                         buf.extend_from_slice(&tmp[..n]);
                     }
-                    let req: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
+                    let req: Value = serde_json::from_slice(&buf[head_end..buf.len().min(head_end + len)]).unwrap_or(Value::Null);
                     let args = req["args"].as_array().cloned().unwrap_or_default();
                     let out = match crate::commands::dispatch(&app, req["method"].as_str().unwrap_or(""), args).await {
                         Ok(v) => json!({ "ok": true, "value": v }),
@@ -80,7 +93,7 @@ pub fn start(app: AppRef) {
 
 #[cfg(test)]
 mod tests {
-    use super::allowed;
+    use super::{allowed, body_len, MAX_BODY};
 
     #[test]
     fn only_local_tools_get_in() {
@@ -89,5 +102,16 @@ mod tests {
         assert!(!allowed("POST /api HTTP/1.1\r\nHost: 127.0.0.1:5184\r\nOrigin: https://example.com\r\n\r\n", 5184));
         assert!(!allowed("POST /api HTTP/1.1\r\nHost: evil.example:5184\r\n\r\n", 5184));
         assert!(!allowed("POST /api HTTP/1.1\r\n\r\n", 5184));
+    }
+
+    #[test]
+    fn huge_or_bad_bodies_are_refused() {
+        assert_eq!(body_len("POST /api HTTP/1.1\r\nContent-Length: 42\r\n\r\n"), Some(42));
+        assert_eq!(body_len("POST /api HTTP/1.1\r\ncontent-length:7\r\n\r\n"), Some(7));
+        assert_eq!(body_len("POST /api HTTP/1.1\r\nHost: 127.0.0.1:5184\r\n\r\n"), Some(0));
+        assert_eq!(body_len(&format!("POST /api HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n\r\n")), Some(MAX_BODY));
+        assert_eq!(body_len(&format!("POST /api HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1)), None);
+        assert_eq!(body_len("POST /api HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n"), None);
+        assert_eq!(body_len("POST /api HTTP/1.1\r\nContent-Length: -1\r\n\r\n"), None);
     }
 }
