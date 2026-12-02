@@ -86,11 +86,15 @@ pub fn docx_xml_to_markdown(xml: &str) -> String {
     md
 }
 
+/// The document text of a .docx, refused when it unzips to more than any lesson file may hold: a small hostile file
+/// could otherwise inflate to hundreds of megabytes. The size is checked as declared, before anything is inflated;
+/// the zip reader stops an entry that inflates past its declared size, and the read is capped as well.
 fn read_docx(bytes: &[u8]) -> Result<String, String> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "This .docx file could not be opened (it may be damaged or password-protected).".to_string())?;
-    let mut entry = zip.by_name("word/document.xml").map_err(|_| "This .docx file has no document text.".to_string())?;
-    let mut xml = String::new();
-    entry.by_ref().take(200 * 1024 * 1024).read_to_string(&mut xml).map_err(|e| e.to_string())?;
+    let entry = zip.by_name("word/document.xml").map_err(|_| "This .docx file has no document text.".to_string())?;
+    if entry.size() > MAX_FILE_BYTES { return Err(format!("This .docx file unpacks to more than {} MB of text.", MAX_FILE_BYTES / 1_048_576)) }
+    let mut xml = String::with_capacity(entry.size() as usize);
+    entry.take(MAX_FILE_BYTES).read_to_string(&mut xml).map_err(|_| "This .docx file is damaged.".to_string())?;
     Ok(docx_xml_to_markdown(&xml))
 }
 
@@ -306,6 +310,23 @@ mod tests {
 <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/></w:numPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p>
 <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/></w:numPr></w:pPr><w:r><w:t>two</w:t></w:r></w:p></w:body>"#;
         assert_eq!(docx_xml_to_markdown(xml), "# Cells & energy\n\nFirst sentence.\n\n- one\n- two");
+    }
+
+    fn docx_of(xml: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        w.start_file("word/document.xml", zip::write::SimpleFileOptions::default().large_file(true)).unwrap();
+        w.write_all(xml).unwrap();
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn a_docx_that_unzips_past_the_file_limit_is_refused() {
+        assert_eq!(read_docx(&docx_of(b"<w:p><w:r><w:t>Cells</w:t></w:r></w:p>")).unwrap(), "Cells");
+        // A few hundred kilobytes that inflate past the limit for any lesson file.
+        let bomb = docx_of(&vec![b' '; MAX_FILE_BYTES as usize + 1]);
+        assert!(bomb.len() < 1024 * 1024);
+        assert!(read_docx(&bomb).unwrap_err().contains("unpacks to more than"));
     }
 
     #[test]
