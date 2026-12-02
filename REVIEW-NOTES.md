@@ -11,9 +11,9 @@ more urgent it finds), fixes it, and updates this file.
    warning for `settings::ROUTINE_MODEL`, which `routine.rs` already uses. Delete it.
 2. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
    `sort_unstable_by` that should be `sort_unstable_by_key` in `commands.rs`. Small, but fix them so new warnings stand out.
-3. **Dev bridge has no read timeout** (`engine/src/devbridge.rs`, debug builds only). A local client that opens a
-   connection and never finishes its request holds a task open forever. Plan: wrap the head and body reads in a
-   `tokio::time::timeout` of about 30 seconds.
+3. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
+   on `while let Ok(msg) = rx.recv()`, so when more than 256 events queue up the receiver reports `Lagged` and the
+   stream closes silently. Plan: skip ahead on `Lagged` and stop only on `Closed`.
 
 ## Not checked yet
 
@@ -22,6 +22,9 @@ more urgent it finds), fixes it, and updates this file.
 
 ## Done
 
+- 2026-12-02: The debug-only dev bridge gives a client 30 seconds to send its whole request (head and body). A
+  client that connected and then stalled used to hold a task and its buffer open for as long as the app ran. The
+  reads became two small helpers, `read_head` and `read_to`, with tests for a stalled and an oversized request.
 - 2026-12-01: The debug-only dev bridge refuses a request whose `Content-Length` is over 8 MB or not a number with
   `413` before reading it, instead of reading whatever size the client claimed into memory. It also parses only the
   declared body, not any bytes sent after it.
