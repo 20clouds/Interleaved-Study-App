@@ -1,7 +1,9 @@
 // The bridge to the Rust engine: one `call` per API method (JSON in, JSON out), events from the engine, and the
-// engine's questions to the app (confirmation sheets and open/save panels), answered on the main thread.
+// engine's questions to the app: confirmation sheets and open/save panels, answered on the main thread, and the text
+// of a PDF, read with PDFKit on the engine's worker thread.
 import AppKit
 import CEngine
+import PDFKit
 import UniformTypeIdentifiers
 
 struct EngineError: LocalizedError {
@@ -88,9 +90,13 @@ private struct AnyEncodable: Encodable {
     func encode(to encoder: Encoder) throws { try value.encode(to: encoder) }
 }
 
-/// The engine's questions. Each runs on the main thread while the engine thread that asked waits for the answer.
+/// The engine's questions. Each runs on the main thread while the engine thread that asked waits for the answer,
+/// except reading a PDF, which needs no window and runs on the engine thread that asked.
 enum Host {
     static func answer(_ req: [String: Any]) -> Any {
+        if req["op"] as? String == "pdfText" {
+            return pdfText(path: req["path"] as? String ?? "", maxBytes: req["maxBytes"] as? Int ?? 0)
+        }
         let sem = DispatchSemaphore(value: 0)
         var result: Any = NSNull()
         DispatchQueue.main.async {
@@ -100,6 +106,19 @@ enum Host {
         }
         sem.wait()
         return result
+    }
+
+    /// The text of each page of a PDF, or null when it cannot be read. Only a regular file within the size limit is
+    /// read: a pipe named like a PDF would never end.
+    private static func pdfText(path: String, maxBytes: Int) -> Any {
+        autoreleasepool { () -> Any in
+            let url = URL(fileURLWithPath: path)
+            guard let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), v.isRegularFile == true,
+                  let size = v.fileSize, size <= maxBytes,
+                  let data = try? Data(contentsOf: url), data.count <= maxBytes,
+                  let doc = PDFDocument(data: data), !doc.isLocked else { return NSNull() }
+            return (0..<doc.pageCount).map { doc.page(at: $0)?.string ?? "" }
+        }
     }
 
     @MainActor private static func present(_ req: [String: Any], done: @escaping (Any) -> Void) {

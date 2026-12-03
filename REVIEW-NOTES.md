@@ -20,10 +20,16 @@ How to use it:
 
 ## Notes for later runs
 
+- 2026-12-03 **PDF text now comes from PDFKit; check it on a real Mac.** The Swift side (`Host.pdfText` in
+  `app/Sources/InterleavedStudy/Engine.swift`) was written in a review environment with no Swift compiler, so it has
+  not been built or run there. Before merging: build the app, import a few lecture PDFs (including one with columns
+  and one marked "secured" with no password), and check the text order is good enough for topics. There is still no
+  time limit on reading one PDF: a pathological page blocks one worker thread and holds up that import until PDFKit
+  finishes. That is low priority.
 - 2026-12-02 **Where to look next.** `routine.rs` has now been read in full: ids, branch names and repository
   names that reach GitHub API paths are all checked, the repository must be private, and a restored backup cannot
-  change where tokens go. No problems found there. `importer.rs` has been reviewed for DOCX (fixed today); the PDF
-  path is still open (see "Next up"). Still unreviewed: `preprocess.rs` (text clean-up, mostly regex, so check for
+  change where tokens go. No problems found there. `importer.rs` has now been reviewed in full (DOCX on 12-02, PDF on
+  12-03), and so has the `.xlsx` deadline path in `deadlines.rs`, which checks declared sizes before inflating anything. Still unreviewed: `preprocess.rs` (text clean-up, mostly regex, so check for
   slow patterns on huge input) and most of the Swift app under `app/` (a quick look at links and file writes found
   nothing).
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
@@ -35,26 +41,30 @@ How to use it:
 
 ## Next up
 
-1. **PDF import has no limit on what a hostile file inflates to, and no time limit** (`engine/src/importer.rs`,
-   `read_pdf`). `pdf_extract` inflates every compressed stream in full, so a 60 MB PDF can expand to gigabytes, and
-   `catch_unwind` does not stop deep recursion from overflowing the stack (which aborts the app). Native fix to
-   consider: read PDF text in Swift with PDFKit (`PDFDocument(data:)`, `page.string`) and drop the `pdf-extract`
-   crate. Check first that PDFKit's text order is good enough for lessons.
-2. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
+1. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
    warning for `settings::ROUTINE_MODEL`, which `routine.rs` already uses. Delete it.
-3. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
+2. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
    `sort_unstable_by` that should be `sort_unstable_by_key` in `commands.rs`, and a needless `format!` on the
    `/events` reply in `devbridge.rs`. Small, but fix them so new warnings stand out.
-4. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
+3. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
    on `while let Ok(msg) = rx.recv()`, so when more than 256 events queue up the receiver reports `Lagged` and the
    stream closes silently. Plan: skip ahead on `Lagged` and stop only on `Closed`.
 
 ## Not checked yet
 
+- **Swift build.** The review environment is Linux with no Swift toolchain, so Swift changes cannot be compiled
+  there. Keep Swift edits small and plain, and say in the commit that they were not built.
 - **Dependency vulnerability check.** The OSV vulnerability service is blocked from the review environment, and
   installing `cargo-audit` was refused. Dependencies have been checked by hand against known CVEs instead.
 
 ## Done
+
+- 2026-12-03: PDF text is read by the Mac's own PDFKit instead of the bundled `pdf-extract`/`lopdf` parser. That
+  parser inflated every compressed stream in full with no limit, both while opening a file (object streams) and
+  while reading pages, so a small hostile PDF could ask for gigabytes and abort the app. A bomb inside an
+  encrypted PDF could not even be spotted by a check on the raw bytes, because the parser decrypts before inflating.
+  Removing the crate removed 27 packages from `Cargo.lock`. The engine asks the app through a new `pdfText` host
+  question, which is answered on the engine's worker thread, not the main one.
 
 - 2026-12-02: Importing a .docx refuses one whose document text unzips to more than 60 MB, the same limit as any
   lesson file, and checks this from the declared size before inflating anything. A few hundred kilobytes could

@@ -98,15 +98,9 @@ fn read_docx(bytes: &[u8]) -> Result<String, String> {
     Ok(docx_xml_to_markdown(&xml))
 }
 
-/// The PDF's text and page count. The page count comes from the same parse, so a hostile file is parsed once.
-fn read_pdf(bytes: &[u8]) -> Result<(String, i64), String> {
-    // The PDF parser can panic on malformed files; that must never take the app down.
-    let res = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem_by_pages(bytes));
-    let pages = match res {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => return Err(format!("This PDF could not be read ({e}).")),
-        Err(_) => return Err("This PDF could not be read (its structure is not supported).".into()),
-    };
+/// The PDF's text and page count, read by the Mac's own PDF parser (PDFKit). The page count comes from the same read.
+fn read_pdf(file: &Path) -> Result<(String, i64), String> {
+    let pages = crate::host::pdf_pages(file, MAX_FILE_BYTES).ok_or("This PDF could not be read.")?;
     let n = pages.len() as i64;
     let text = pages.join("\n\n");
     // Re-flow: lines inside a paragraph are joined; blank lines separate paragraphs.
@@ -134,7 +128,7 @@ pub fn read_document(file: &Path) -> Result<(String, Option<&'static str>, FileI
     let (text, note) = match ext.as_str() {
         e if TEXT_EXT.contains(&e) => (String::from_utf8_lossy(&bytes).to_string(), None),
         _ if !info.genuine => return Err(format!("This file is not really a .{ext} file.")),
-        "pdf" => match read_pdf(&bytes) {
+        "pdf" => match read_pdf(file) {
             Ok((t, n)) => { info.pages = Some(n); (t, Some(BEST_EFFORT_NOTE)) }
             // A PDF the Mac cannot parse may still be readable by the AI; the caller decides.
             Err(_) => (String::new(), Some(BEST_EFFORT_NOTE)),
