@@ -29,9 +29,10 @@ How to use it:
 - 2026-12-02 **Where to look next.** `routine.rs` has now been read in full: ids, branch names and repository
   names that reach GitHub API paths are all checked, the repository must be private, and a restored backup cannot
   change where tokens go. No problems found there. `importer.rs` has now been reviewed in full (DOCX on 12-02, PDF on
-  12-03), and so has the `.xlsx` deadline path in `deadlines.rs`, which checks declared sizes before inflating anything. Still unreviewed: `preprocess.rs` (text clean-up, mostly regex, so check for
-  slow patterns on huge input) and most of the Swift app under `app/` (a quick look at links and file writes found
-  nothing).
+  12-03), and so has the `.xlsx` deadline path in `deadlines.rs`, which checks declared sizes before inflating anything. `preprocess.rs` was
+  reviewed on 12-04: Rust's `regex` crate cannot backtrack, so its patterns are linear; the danger there is loops
+  that recount or rescan, not regexes. Still unreviewed: most of the Swift app under `app/` (a quick look at links
+  and file writes found nothing) and `organize.rs` beyond the lookups listed in "Next up".
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
@@ -41,12 +42,19 @@ How to use it:
 
 ## Next up
 
-1. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
+1. **Per-topic rescans of the whole paragraph list** (found 12-04, same bug class as the 12-04 fix, smaller
+   impact). Each of these scans every paragraph once per topic, so the cost is topics × paragraphs: `slice_text`
+   called from `Core::provisional_items` and `Core` line ~640 (`core.rs`), from `organize.rs` lines ~177 and ~257,
+   the `words` closure and fallback sum in `organize.rs` (~227, ~265), the `find` in `organize.rs` ~344, and the
+   duplicate-name `find` at the end of `preprocess::provisional_topics`. Measured on a 46 MB lesson of identical
+   paragraphs: 0.4 s, so slow but not a hang. Paragraph ids are `1..=n` in order, so `paras.partition_point` (or
+   indexing by `id - 1`) gives each range directly. Fix all of them in one run, with one shared range helper.
+2. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
    warning for `settings::ROUTINE_MODEL`, which `routine.rs` already uses. Delete it.
-2. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
+3. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
    `sort_unstable_by` that should be `sort_unstable_by_key` in `commands.rs`, and a needless `format!` on the
    `/events` reply in `devbridge.rs`. Small, but fix them so new warnings stand out.
-3. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
+4. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
    on `while let Ok(msg) = rx.recv()`, so when more than 256 events queue up the receiver reports `Lagged` and the
    stream closes silently. Plan: skip ahead on `Lagged` and stop only on `Closed`.
 
@@ -58,6 +66,13 @@ How to use it:
   installing `cargo-audit` was refused. Dependencies have been checked by hand against known CVEs instead.
 
 ## Done
+
+- 2026-12-04: Building provisional topics (`preprocess::provisional_topics`) no longer recounts every paragraph of
+  a growing run of heading-only sections on each merge step. A lesson of short heading lines (1.1 MB of `ABCDE`
+  lines) took 48 s; 60 MB would have taken days, and the import holds the app lock and a database transaction
+  while it runs, so the whole app froze. Each section now carries its body word count. Now 1.1 MB takes 72 ms and
+  14 MB under 1 s. Output was compared with the old code on 3,000 random lessons and is identical; a test with
+  200,000 headings fails on the old code (80 s) and passes in 0.15 s.
 
 - 2026-12-03: PDF text is read by the Mac's own PDFKit instead of the bundled `pdf-extract`/`lopdf` parser. That
   parser inflated every compressed stream in full with no limit, both while opening a file (object streams) and

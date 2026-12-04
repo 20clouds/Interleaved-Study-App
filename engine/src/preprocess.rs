@@ -270,6 +270,7 @@ struct Section {
     heading: Option<String>,
     unit: String,
     paras: Vec<Para>,
+    body_words: i64, // words in the non-heading paragraphs, kept as paragraphs are added
 }
 
 /// Provisional topics before AI: sections split at headings, big sections split by size and named from their first sentence.
@@ -285,28 +286,29 @@ pub fn provisional_topics(paras: &[Para], lesson_title: &str) -> Vec<Provisional
     for p in paras {
         if let Some(h) = &p.heading {
             if h.level == min_level && many_top { unit = h.text.clone(); }
-            sections.push(Section { heading: Some(h.text.clone()), unit: unit.clone(), paras: vec![p.clone()] });
+            sections.push(Section { heading: Some(h.text.clone()), unit: unit.clone(), paras: vec![p.clone()], body_words: 0 });
         } else {
-            if sections.is_empty() { sections.push(Section { heading: None, unit: unit.clone(), paras: vec![] }); }
-            sections.last_mut().unwrap().paras.push(p.clone());
+            if sections.is_empty() { sections.push(Section { heading: None, unit: unit.clone(), paras: vec![], body_words: 0 }); }
+            let s = sections.last_mut().unwrap();
+            s.paras.push(p.clone());
+            s.body_words += p.words;
         }
     }
-    // Merge heading-only or tiny sections into the following one (or previous for the last)
-    let body_words = |s: &Section| s.paras.iter().filter(|p| p.heading.is_none()).map(|p| p.words).sum::<i64>();
+    // Merge heading-only or tiny sections into the following one (or previous for the last).
+    // Word counts are carried along, not recounted, so a long run of headings stays linear.
     let mut merged: Vec<Section> = Vec::new();
     let n = sections.len();
     let mut carry: Option<Section> = None;
     for (i, mut s) in sections.into_iter().enumerate() {
         if let Some(prev) = carry.take() {
-            let w = body_words(&prev);
             let mut ps = prev.paras;
             ps.append(&mut s.paras);
             s.paras = ps;
-            if s.heading.is_none() || w == 0 { s.heading = s.heading.or(prev.heading); }
+            s.body_words += prev.body_words;
+            if s.heading.is_none() || prev.body_words == 0 { s.heading = s.heading.or(prev.heading); }
         }
-        let w = body_words(&s);
-        if w < 60 && i < n - 1 { carry = Some(s); continue }
-        if w < 60 && !merged.is_empty() { merged.last_mut().unwrap().paras.extend(s.paras); continue }
+        if s.body_words < 60 && i < n - 1 { carry = Some(s); continue }
+        if s.body_words < 60 && !merged.is_empty() { merged.last_mut().unwrap().paras.extend(s.paras); continue }
         merged.push(s);
     }
     let mut out: Vec<ProvisionalTopic> = Vec::new();
@@ -406,5 +408,21 @@ mod tests {
         let ps = to_paras(long.trim());
         assert!(ps.len() >= 2);
         assert!(ps.iter().all(|p| p.words <= 210));
+    }
+
+    #[test]
+    fn a_long_run_of_headings_is_merged_in_linear_time() {
+        // Heading-only sections fold into the next one. Recounting the growing run on every step
+        // made 160,000 headings take close to a minute; this must finish at once.
+        let n = 200_000;
+        let mut paras: Vec<Para> = (1..=n).map(|i| Para { id: i, text: format!("HEADING {i}"), words: 2, heading: Some(Heading { level: 2, text: format!("HEADING {i}") }) }).collect();
+        paras.push(Para { id: n + 1, text: "Cells divide in stages.".into(), words: 4, heading: None });
+        let t = std::time::Instant::now();
+        let prov = provisional_topics(&paras, "Lesson");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
+        // The merged run is still cut into pieces of at most 1200 words, covering every paragraph once.
+        assert_eq!((prov[0].start, prov[prov.len() - 1].end), (1, n + 1));
+        assert!(prov.windows(2).all(|w| w[1].start == w[0].end + 1));
+        assert_eq!(prov.iter().map(|t| t.words).sum::<i64>(), 2 * n + 4);
     }
 }
