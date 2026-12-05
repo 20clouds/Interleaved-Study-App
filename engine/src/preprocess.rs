@@ -345,7 +345,7 @@ pub fn provisional_topics(paras: &[Para], lesson_title: &str) -> Vec<Provisional
         let n = seen.entry(k.clone()).or_insert(0);
         *n += 1;
         if *n > 1 {
-            let p = paras.iter().find(|x| x.id > t.start && x.heading.is_none()).or_else(|| paras.iter().find(|x| x.id == t.start));
+            let p = paras[paras.partition_point(|x| x.id <= t.start)..].iter().find(|x| x.heading.is_none()).or_else(|| paras[para_span(paras, t.start, t.start)].first());
             if let Some(p) = p {
                 let alt = first_sentence_name(&p.text);
                 if !alt.is_empty() && norm_name(&alt) != k { t.name = alt; }
@@ -355,8 +355,15 @@ pub fn provisional_topics(paras: &[Para], lesson_title: &str) -> Vec<Provisional
     out
 }
 
+/// Where the paragraphs with ids from `start` to `end` sit in `paras`. Ids rise with position (`to_paras` numbers
+/// them), so this is two binary searches instead of a scan of the whole lesson for every topic.
+pub fn para_span(paras: &[Para], start: i64, end: i64) -> std::ops::Range<usize> {
+    let a = paras.partition_point(|p| p.id < start);
+    a..paras.partition_point(|p| p.id <= end).max(a)
+}
+
 pub fn slice_text(paras: &[Para], start: i64, end: i64) -> String {
-    paras.iter().filter(|p| p.id >= start && p.id <= end).map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n\n")
+    paras[para_span(paras, start, end)].iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n\n")
 }
 
 #[cfg(test)]

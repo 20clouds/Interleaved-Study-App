@@ -36,27 +36,27 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-02 **Branch state.** As of this morning, `main` and `daily-review` were the same commit (`b7132c9`), so
-  earlier fixes had been merged. Check `git log origin/main..origin/daily-review` to see what is still waiting
-  for approval.
+- 2026-12-05 **Branch state.** `main` is still at `b7132c9` (12-02). `daily-review` has the 12-02 DOCX, 12-03 PDFKit,
+  12-04 and 12-05 fixes waiting for approval on top of it; check `git log origin/main..origin/daily-review`.
+- 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
+  `plugins/post-patch-validation` is the closest and was used instead. `cargo clippy --all-targets` reports 21
+  warnings, all older than 12-05.
 
 ## Next up
 
-1. **Per-topic rescans of the whole paragraph list** (found 12-04, same bug class as the 12-04 fix, smaller
-   impact). Each of these scans every paragraph once per topic, so the cost is topics × paragraphs: `slice_text`
-   called from `Core::provisional_items` and `Core` line ~640 (`core.rs`), from `organize.rs` lines ~177 and ~257,
-   the `words` closure and fallback sum in `organize.rs` (~227, ~265), the `find` in `organize.rs` ~344, and the
-   duplicate-name `find` at the end of `preprocess::provisional_topics`. Measured on a 46 MB lesson of identical
-   paragraphs: 0.4 s, so slow but not a hang. Paragraph ids are `1..=n` in order, so `paras.partition_point` (or
-   indexing by `id - 1`) gives each range directly. Fix all of them in one run, with one shared range helper.
-2. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
+1. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
    warning for `settings::ROUTINE_MODEL`, which `routine.rs` already uses. Delete it.
-3. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
+2. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
    `sort_unstable_by` that should be `sort_unstable_by_key` in `commands.rs`, and a needless `format!` on the
    `/events` reply in `devbridge.rs`. Small, but fix them so new warnings stand out.
-4. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
+3. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
    on `while let Ok(msg) = rx.recv()`, so when more than 256 events queue up the receiver reports `Lagged` and the
    stream closes silently. Plan: skip ahead on `Lagged` and stop only on `Closed`.
+
+4. **One more per-window paragraph scan** (found 12-05, variant of the 12-05 fix, low impact).
+   `organize::organize_prompt` builds each window's prompt with `o.paras.iter().filter(|p| p.id >= o.from && p.id <=
+   o.to)`, so the cost is windows × paragraphs. Windows are few (thousands of words each), so this is far below the
+   12-05 case, but `preprocess::para_span` now does it in two binary searches. One-line change; add no new helper.
 
 ## Not checked yet
 
@@ -66,6 +66,16 @@ How to use it:
   installing `cargo-audit` was refused. Dependencies have been checked by hand against known CVEs instead.
 
 ## Done
+
+- 2026-12-05: Topic word counts and topic text no longer rescan the whole lesson for every topic. Finishing a
+  lesson (`organize::finalize_windows`) counted each topic's words with a full pass over every paragraph, and a
+  leading run of empty topics was recounted over its growing range on each step: 100,000 small topics over 200,000
+  paragraphs took 54 s (25 s when the paragraphs were headings) while holding the app. A new
+  `preprocess::para_span` finds a topic's paragraphs by binary search (ids rise with position) and word counts come
+  from a running total, so both cases now take under 0.15 s. `slice_text`, the duplicate-name lookup in
+  `provisional_topics` and the fallback lookups in `topic_excerpts` use it too. Output was compared with the old code
+  on 3,000 random lessons (provisional topics, final topics, word counts and excerpts) and is identical; the new test
+  `many_small_topics_are_counted_in_linear_time` fails on the old code (46 s) and passes in 0.3 s.
 
 - 2026-12-04: Building provisional topics (`preprocess::provisional_topics`) no longer recounts every paragraph of
   a growing run of heading-only sections on each merge step. A lesson of short heading lines (1.1 MB of `ABCDE`

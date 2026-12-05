@@ -2,7 +2,7 @@
 // and local de-duplication. The model never re-outputs source text; we slice locally, at paragraph edges for the
 // topic text and at the opening words the model quotes for each topic's exact excerpt.
 use crate::aijson::{cap, snippet, str_list, str_of, InvalidJson};
-use crate::preprocess::{first_sentence_name, safe_name, slice_text};
+use crate::preprocess::{first_sentence_name, para_span, safe_name, slice_text};
 use crate::rx;
 use crate::types::Para;
 use crate::util::{clamp, is_generic_name, jround, norm_name, sha256};
@@ -224,7 +224,9 @@ pub fn finalize_windows(results: &[WinResult], paras: &[Para], lesson_title: &st
         dedup.push(t);
     }
     // Merge tiny topics into a neighbour
-    let words = |t: &WinTopic| paras.iter().filter(|p| p.id >= t.start && p.id <= t.end && p.heading.is_none()).map(|p| p.words).sum::<i64>();
+    // Body words before each paragraph, so a topic's count is one subtraction however often a growing topic is recounted.
+    let before: Vec<i64> = std::iter::once(0).chain(paras.iter().scan(0, |n, p| { *n += if p.heading.is_none() { p.words } else { 0 }; Some(*n) })).collect();
+    let words = |t: &WinTopic| { let r = para_span(paras, t.start, t.end); before[r.end] - before[r.start] };
     let mut out: Vec<WinTopic> = Vec::new();
     let n = dedup.len();
     let mut i = 0;
@@ -262,7 +264,7 @@ pub fn finalize_windows(results: &[WinResult], paras: &[Para], lesson_title: &st
     }
     out.into_iter().map(|t| {
         let w = words(&t);
-        let w = if w != 0 { w } else { paras.iter().filter(|p| p.id >= t.start && p.id <= t.end).map(|p| p.words).sum() };
+        let w = if w != 0 { w } else { paras[para_span(paras, t.start, t.end)].iter().map(|p| p.words).sum() };
         FinalTopic { t, words: w }
     }).collect()
 }
@@ -341,10 +343,10 @@ pub fn topic_excerpts(paras: &[Para], topics: &[ExcerptTopic]) -> Vec<String> {
         off += n + 2;
     }
     let para_start = |id: i64| -> usize {
-        start_of.get(&id).copied().or_else(|| paras.iter().find(|p| p.id >= id).and_then(|p| start_of.get(&p.id).copied())).unwrap_or(full.len())
+        start_of.get(&id).copied().or_else(|| paras.get(paras.partition_point(|p| p.id < id)).and_then(|p| start_of.get(&p.id).copied())).unwrap_or(full.len())
     };
     let para_end = |id: i64| -> usize {
-        end_of.get(&id).copied().or_else(|| paras.iter().rev().find(|p| p.id <= id).and_then(|p| end_of.get(&p.id).copied())).unwrap_or(full.len())
+        end_of.get(&id).copied().or_else(|| paras.partition_point(|p| p.id <= id).checked_sub(1).and_then(|i| end_of.get(&paras[i].id).copied())).unwrap_or(full.len())
     };
     let f = fold(&full);
     // A quote found right after a line's "## " or "- " marker starts at the line instead, keeping the marker.
@@ -458,6 +460,28 @@ mod tests {
         let a = "Enzymes are biological catalysts that speed up reactions. ".repeat(14);
         let b = "Competitive inhibitors bind the active site and block the substrate. ".repeat(14);
         to_paras(&format!("# Enzymes\n\n{a}\n\n{b}\n\n## Regulation\n\nAllosteric sites change enzyme shape. {a}"))
+    }
+
+    #[test]
+    fn many_small_topics_are_counted_in_linear_time() {
+        // Every topic used to rescan the whole lesson to count its words, and a leading run of empty topics was
+        // recounted over its growing range on each step: 200,000 paragraphs took close to a minute.
+        let n = 200_000i64;
+        let topics = |heading: bool| -> (Vec<Para>, Vec<WinTopic>) {
+            let paras = (1..=n).map(|i| Para { id: i, text: "Cells divide.".into(), words: 2, heading: heading.then(|| crate::types::Heading { level: 2, text: "Cells divide.".into() }) }).collect();
+            let ts = (0..n / 2).map(|k| serde_json::from_value(json!({ "start": 2 * k + 1, "end": 2 * k + 2, "name": format!("Topic {}", k % 3) })).unwrap()).collect();
+            (paras, ts)
+        };
+        for heading in [false, true] {
+            let (paras, ts) = topics(heading);
+            let t = std::time::Instant::now();
+            let fin = finalize_windows(&[WinResult { title: None, topics: ts }], &paras, "Lesson");
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
+            assert_eq!((fin.len(), fin[0].t.start, fin[0].t.end, fin[0].words), (1, 1, n, 2 * n));
+        }
+        let paras = topics(false).0;
+        assert_eq!(slice_text(&paras, n - 1, n + 5), "Cells divide.\n\nCells divide.");
+        assert_eq!((slice_text(&paras, -3, 0), slice_text(&paras, 5, 4)), (String::new(), String::new()));
     }
 
     #[test]
