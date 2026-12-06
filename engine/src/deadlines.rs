@@ -298,8 +298,8 @@ mod tests {
         assert_eq!((m.items.len(), m.dropped), (1, 2));
     }
 
-    /// A minimal .xlsx whose one sheet holds the given `<c>` cells (inline strings).
-    fn xlsx(cells: &[(&str, &str)]) -> Vec<u8> {
+    /// A minimal .xlsx whose one sheet holds the given `<c>` cells (inline strings), plus any `extra` parts.
+    fn xlsx(cells: &[(&str, &str)], extra: &[(&str, &str)]) -> Vec<u8> {
         use std::io::Write;
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opt = zip::write::SimpleFileOptions::default();
@@ -314,6 +314,7 @@ mod tests {
             rows.push_str(&format!(r#"<row r="{n}"><c r="{r}" t="inlineStr"><is><t>{v}</t></is></c></row>"#));
         }
         file("xl/worksheets/sheet1.xml", &format!(r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#));
+        for (name, body) in extra { file(name, body); }
         z.finish().unwrap().into_inner()
     }
 
@@ -329,7 +330,7 @@ mod tests {
 
     #[test]
     fn xlsx_rows_keep_their_columns() {
-        let s = read_bytes("plan.xlsx", &xlsx(&[("B2", "Essay 1"), ("C2", "2026-03-04"), ("A4", "Exam")])).unwrap();
+        let s = read_bytes("plan.xlsx", &xlsx(&[("B2", "Essay 1"), ("C2", "2026-03-04"), ("A4", "Exam")], &[])).unwrap();
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].name, "Plan");
         assert_eq!(s[0].rows, vec![vec![Value::Null, json!("Essay 1"), json!("2026-03-04")], vec![json!("Exam")]]);
@@ -338,7 +339,16 @@ mod tests {
     #[test]
     fn far_apart_cells_do_not_make_a_grid() {
         // Laid out as one grid this is 17 billion cells; streamed it is two rows, the far column dropped.
-        let s = read_bytes("bomb.xlsx", &xlsx(&[("A1", "Quiz"), ("XFD1048576", "x")])).unwrap();
+        let s = read_bytes("bomb.xlsx", &xlsx(&[("A1", "Quiz"), ("XFD1048576", "x")], &[])).unwrap();
+        assert_eq!(s[0].rows, vec![vec![json!("Quiz")]]);
+    }
+
+    #[test]
+    fn a_huge_shared_string_count_is_not_reserved() {
+        // calamine 0.38 reserved room for `uniqueCount` strings up front: 100 billion asks for 2.4 TB and aborts the
+        // app from a file of a few hundred bytes (RUSTSEC-2026-0628's XLSX sibling, fixed in 0.39).
+        let sst = r#"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="100000000000"><si><t>Essay</t></si></sst>"#;
+        let s = read_bytes("count.xlsx", &xlsx(&[("A1", "Quiz")], &[("xl/sharedStrings.xml", sst)])).unwrap();
         assert_eq!(s[0].rows, vec![vec![json!("Quiz")]]);
     }
 

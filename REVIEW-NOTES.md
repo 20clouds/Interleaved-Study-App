@@ -36,11 +36,19 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-05 **Branch state.** `main` is still at `b7132c9` (12-02). `daily-review` has the 12-02 DOCX, 12-03 PDFKit,
-  12-04 and 12-05 fixes waiting for approval on top of it; check `git log origin/main..origin/daily-review`.
+- 2026-12-06 **Branch state.** `main` is still at `b7132c9` (12-02). `daily-review` has the 12-02 DOCX, 12-03 PDFKit,
+  12-04, 12-05 and 12-06 fixes waiting for approval on top of it; check `git log origin/main..origin/daily-review`.
+- 2026-12-06 **Dependency audit works now.** `git clone --depth 1 https://github.com/rustsec/advisory-db` succeeds
+  from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
+  `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
+  `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
+  advisories appear every week. The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  does not work here.
+- 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
-  `plugins/post-patch-validation` is the closest and was used instead. `cargo clippy --all-targets` reports 21
-  warnings, all older than 12-05.
+  `plugins/post-patch-validation` is the closest and was used instead. `cargo clippy --all-targets` reports 19
+  warnings on 12-06, all older than 12-05; the 7 "compiling a regex in a loop" ones are false positives, because
+  `rx!` compiles each pattern once.
 
 ## Next up
 
@@ -57,15 +65,25 @@ How to use it:
    `organize::organize_prompt` builds each window's prompt with `o.paras.iter().filter(|p| p.id >= o.from && p.id <=
    o.to)`, so the cost is windows × paragraphs. Windows are few (thousands of words each), so this is far below the
    12-05 case, but `preprocess::para_span` now does it in two binary searches. One-line change; add no new helper.
+5. **PDF read can outgrow its size check** (found 12-06, low impact, Swift). `Host.pdfText` in `Engine.swift` checks
+   the file size, then reads it whole with `Data(contentsOf:)`, so a file that grows in between is read in full
+   before the second size check. Only a local file the person picked can do this. Read through a `FileHandle`
+   with `read(upToCount: maxBytes + 1)` instead. It cannot be built here, so keep the change small.
 
 ## Not checked yet
 
 - **Swift build.** The review environment is Linux with no Swift toolchain, so Swift changes cannot be compiled
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
-- **Dependency vulnerability check.** The OSV vulnerability service is blocked from the review environment, and
-  installing `cargo-audit` was refused. Dependencies have been checked by hand against known CVEs instead.
 
 ## Done
+
+- 2026-12-06: `calamine` (the `.xlsx` deadline reader) moved from 0.38 to 0.39, which fixes RUSTSEC-2026-0628.
+  The app only opens `.xlsx`, so that advisory's `.xls`/`.xlsb`/`.ods` bugs could not be reached, but the same
+  release also fixes an `.xlsx` bug the app does reach: 0.38 reserved room for as many shared strings as the file's
+  `uniqueCount` claimed, so a few-hundred-byte `.xlsx` declaring 100 billion asked for 2.4 TB and aborted the whole
+  app on import. The unzipped-size check could not catch it because the attribute is a few bytes. The new test
+  `a_huge_shared_string_count_is_not_reserved` aborts on 0.38 and passes on 0.39. The upgrade adds `cfb` and `fnv`
+  to `Cargo.lock`.
 
 - 2026-12-05: Topic word counts and topic text no longer rescan the whole lesson for every topic. Finishing a
   lesson (`organize::finalize_windows`) counted each topic's words with a full pass over every paragraph, and a
