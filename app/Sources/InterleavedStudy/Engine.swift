@@ -109,7 +109,9 @@ enum Host {
     }
 
     /// The text of each page of a PDF, or null when it cannot be read. Only a regular file within the size limit is
-    /// read: a pipe named like a PDF would never end.
+    /// read: a pipe named like a PDF would never end. The text has the same limit as the file, because compressed
+    /// page text can unpack to a thousand times its size and is copied several times on its way to the engine. A
+    /// page is measured before its text is copied out, so a page over the limit is never copied.
     private static func pdfText(path: String, maxBytes: Int) -> Any {
         autoreleasepool { () -> Any in
             let url = URL(fileURLWithPath: path)
@@ -117,7 +119,18 @@ enum Host {
                   let size = v.fileSize, size <= maxBytes,
                   let data = try? Data(contentsOf: url), data.count <= maxBytes,
                   let doc = PDFDocument(data: data), !doc.isLocked else { return NSNull() }
-            return (0..<doc.pageCount).map { doc.page(at: $0)?.string ?? "" }
+            var pages: [String] = []
+            var left = maxBytes
+            for i in 0..<doc.pageCount {
+                guard let page = doc.page(at: i) else { pages.append(""); continue }
+                // A UTF-16 character is at least one UTF-8 byte, so too many characters means too many bytes.
+                guard page.numberOfCharacters <= left else { return NSNull() }
+                let text = page.string ?? ""
+                left -= text.utf8.count
+                guard left >= 0 else { return NSNull() }
+                pages.append(text)
+            }
+            return pages
         }
     }
 

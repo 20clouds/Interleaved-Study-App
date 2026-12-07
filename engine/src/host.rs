@@ -31,8 +31,9 @@ async fn ask(req: Value) -> Value {
     tokio::task::spawn_blocking(move || ask_blocking(&req)).await.unwrap_or(Value::Null)
 }
 
-/// The text of each page of a PDF, read by the Mac with PDFKit; `None` when it cannot be read. PDFs are parsed by
-/// the system, not by the engine, so a hostile file meets Apple's parser rather than a bundled one. Blocking.
+/// The text of each page of a PDF, read by the Mac with PDFKit; `None` when it cannot be read, or when the file or
+/// its text is over `max_bytes`. PDFs are parsed by the system, not by the engine, so a hostile file meets Apple's
+/// parser rather than a bundled one. Blocking.
 pub fn pdf_pages(path: &Path, max_bytes: u64) -> Option<Vec<String>> {
     let v = ask_blocking(&json!({ "op": "pdfText", "path": path.to_string_lossy(), "maxBytes": max_bytes }));
     v.as_array()?.iter().map(|p| p.as_str().map(str::to_string)).collect()

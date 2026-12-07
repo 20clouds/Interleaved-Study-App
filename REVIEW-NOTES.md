@@ -25,7 +25,8 @@ How to use it:
   not been built or run there. Before merging: build the app, import a few lecture PDFs (including one with columns
   and one marked "secured" with no password), and check the text order is good enough for topics. There is still no
   time limit on reading one PDF: a pathological page blocks one worker thread and holds up that import until PDFKit
-  finishes. That is low priority.
+  finishes. That is low priority. Since 12-07 the text it returns is capped too; also check that a normal lecture
+  PDF still imports (the cap is 60 MB of text, far above any real lecture).
 - 2026-12-02 **Where to look next.** `routine.rs` has now been read in full: ids, branch names and repository
   names that reach GitHub API paths are all checked, the repository must be private, and a restored backup cannot
   change where tokens go. No problems found there. `importer.rs` has now been reviewed in full (DOCX on 12-02, PDF on
@@ -36,8 +37,8 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-06 **Branch state.** `main` is still at `b7132c9` (12-02). `daily-review` has the 12-02 DOCX, 12-03 PDFKit,
-  12-04, 12-05 and 12-06 fixes waiting for approval on top of it; check `git log origin/main..origin/daily-review`.
+- 2026-12-07 **Branch state.** `main` now includes every fix up to 12-06 (`3a7c331`). `daily-review` has only the
+  12-07 PDF text limit on top of it, waiting for approval.
 - 2026-12-06 **Dependency audit works now.** `git clone --depth 1 https://github.com/rustsec/advisory-db` succeeds
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
@@ -52,23 +53,32 @@ How to use it:
 
 ## Next up
 
-1. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
+1. **serde_json 1.0.154 → 1.0.157** (found 12-07, not reachable today). RUSTSEC-2026-0650 (stack overflow when
+   parsing a `Value`) and RUSTSEC-2026-0649 (unvalidated `RawValue`) were published 12-06. Both need serde_json's
+   `raw_value` feature, which nothing in the tree turns on (`cargo tree -e features -i serde_json`), so the app is
+   not affected; the engine does parse untrusted AI replies into `Value`, though, so update the lock
+   (`cargo update -p serde_json`) before anything enables that feature. Lock-file only.
+2. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
    warning for `settings::ROUTINE_MODEL`, which `routine.rs` already uses. Delete it.
-2. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
+3. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
    `sort_unstable_by` that should be `sort_unstable_by_key` in `commands.rs`, and a needless `format!` on the
    `/events` reply in `devbridge.rs`. Small, but fix them so new warnings stand out.
-3. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
+4. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
    on `while let Ok(msg) = rx.recv()`, so when more than 256 events queue up the receiver reports `Lagged` and the
    stream closes silently. Plan: skip ahead on `Lagged` and stop only on `Closed`.
 
-4. **One more per-window paragraph scan** (found 12-05, variant of the 12-05 fix, low impact).
+5. **One more per-window paragraph scan** (found 12-05, variant of the 12-05 fix, low impact).
    `organize::organize_prompt` builds each window's prompt with `o.paras.iter().filter(|p| p.id >= o.from && p.id <=
    o.to)`, so the cost is windows × paragraphs. Windows are few (thousands of words each), so this is far below the
    12-05 case, but `preprocess::para_span` now does it in two binary searches. One-line change; add no new helper.
-5. **PDF read can outgrow its size check** (found 12-06, low impact, Swift). `Host.pdfText` in `Engine.swift` checks
+6. **PDF read can outgrow its size check** (found 12-06, low impact, Swift). `Host.pdfText` in `Engine.swift` checks
    the file size, then reads it whole with `Data(contentsOf:)`, so a file that grows in between is read in full
    before the second size check. Only a local file the person picked can do this. Read through a `FileHandle`
    with `read(upToCount: maxBytes + 1)` instead. It cannot be built here, so keep the change small.
+7. **The PDF is read twice** (found 12-07, low impact). `importer::read_document` hashes the bytes it read, then
+   `Host.pdfText` opens the path again, so a file changed in between is stored with a hash that does not match its
+   text. Only a local file the person picked can do this. Passing the bytes already read would fix it, but they
+   would cross the C bridge as JSON; weigh that first.
 
 ## Not checked yet
 
@@ -76,6 +86,15 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-07: The text PDFKit reads from a PDF (`Host.pdfText` in `Engine.swift`) is capped at the 60 MB lesson
+  limit, like a .docx. The 12-03 move to PDFKit capped the file but not its text, and page text is usually
+  deflate-compressed, which can unpack to about a thousand times its size: a one-megabyte PDF could produce a
+  gigabyte of text, copied about eight times on its way to the engine (Swift strings, JSON, C string, `Value`,
+  page strings, the join, the re-flow), enough to run the Mac out of memory and abort the app on import. Each page
+  is measured with `numberOfCharacters` before its text is copied out; over the limit, the PDF counts as unreadable
+  and takes the existing "the AI may read it" path. What PDFKit itself holds while measuring one page is not
+  limited by this; no public API can. Not built (no Swift compiler in the review environment).
 
 - 2026-12-06: `calamine` (the `.xlsx` deadline reader) moved from 0.38 to 0.39, which fixes RUSTSEC-2026-0628.
   The app only opens `.xlsx`, so that advisory's `.xls`/`.xlsb`/`.ods` bugs could not be reached, but the same
