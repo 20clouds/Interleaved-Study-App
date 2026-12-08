@@ -37,8 +37,8 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-07 **Branch state.** `main` now includes every fix up to 12-06 (`3a7c331`). `daily-review` has only the
-  12-07 PDF text limit on top of it, waiting for approval.
+- 2026-12-08 **Branch state.** `main` now includes every fix up to 12-07 (`da6037c`). `daily-review` has only the
+  12-08 serde_json upgrade on top of it, waiting for approval.
 - 2026-12-06 **Dependency audit works now.** `git clone --depth 1 https://github.com/rustsec/advisory-db` succeeds
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
@@ -53,32 +53,31 @@ How to use it:
 
 ## Next up
 
-1. **serde_json 1.0.154 → 1.0.157** (found 12-07, not reachable today). RUSTSEC-2026-0650 (stack overflow when
-   parsing a `Value`) and RUSTSEC-2026-0649 (unvalidated `RawValue`) were published 12-06. Both need serde_json's
-   `raw_value` feature, which nothing in the tree turns on (`cargo tree -e features -i serde_json`), so the app is
-   not affected; the engine does parse untrusted AI replies into `Value`, though, so update the lock
-   (`cargo update -p serde_json`) before anything enables that feature. Lock-file only.
-2. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
+1. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
    warning for `settings::ROUTINE_MODEL`, which `routine.rs` already uses. Delete it.
-3. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
+2. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
    `sort_unstable_by` that should be `sort_unstable_by_key` in `commands.rs`, and a needless `format!` on the
    `/events` reply in `devbridge.rs`. Small, but fix them so new warnings stand out.
-4. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
+3. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
    on `while let Ok(msg) = rx.recv()`, so when more than 256 events queue up the receiver reports `Lagged` and the
    stream closes silently. Plan: skip ahead on `Lagged` and stop only on `Closed`.
-
-5. **One more per-window paragraph scan** (found 12-05, variant of the 12-05 fix, low impact).
+4. **One more per-window paragraph scan** (found 12-05, variant of the 12-05 fix, low impact).
    `organize::organize_prompt` builds each window's prompt with `o.paras.iter().filter(|p| p.id >= o.from && p.id <=
    o.to)`, so the cost is windows × paragraphs. Windows are few (thousands of words each), so this is far below the
    12-05 case, but `preprocess::para_span` now does it in two binary searches. One-line change; add no new helper.
-6. **PDF read can outgrow its size check** (found 12-06, low impact, Swift). `Host.pdfText` in `Engine.swift` checks
+5. **PDF read can outgrow its size check** (found 12-06, low impact, Swift). `Host.pdfText` in `Engine.swift` checks
    the file size, then reads it whole with `Data(contentsOf:)`, so a file that grows in between is read in full
    before the second size check. Only a local file the person picked can do this. Read through a `FileHandle`
    with `read(upToCount: maxBytes + 1)` instead. It cannot be built here, so keep the change small.
-7. **The PDF is read twice** (found 12-07, low impact). `importer::read_document` hashes the bytes it read, then
+6. **The PDF is read twice** (found 12-07, low impact). `importer::read_document` hashes the bytes it read, then
    `Host.pdfText` opens the path again, so a file changed in between is stored with a hash that does not match its
    text. Only a local file the person picked can do this. Passing the bytes already read would fix it, but they
    would cross the C bridge as JSON; weigh that first.
+7. **Raise three dependency floors in `engine/Cargo.toml`** (found 12-08, variant of the 12-08 fix, low impact).
+   `Cargo.lock` already holds patched versions, but the floors still allow vulnerable ones if the lock is ever
+   regenerated or the engine is used as a library: `tokio = "1"` (RUSTSEC fixes need >= 1.54.1, lock has 1.54.1),
+   `rand = "0.8"` (>= 0.8.6, lock 0.8.8), `zip = "9"` (>= 9.0.5, lock 9.5.0). Set each floor to the locked version;
+   `cargo update` should then change nothing.
 
 ## Not checked yet
 
@@ -86,6 +85,15 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-08: `serde_json` moved from 1.0.154 to 1.0.157, and `Cargo.toml` now requires at least 1.0.157 so a
+  regenerated lock cannot fall back. This fixes three advisories published 12-06: RUSTSEC-2026-0659 (an error
+  message for a `bool` map key could be a `String` holding invalid UTF-8, which is undefined behavior),
+  RUSTSEC-2026-0650 (stack overflow through `RawValue`) and RUSTSEC-2026-0649 (unvalidated `RawValue`). None was
+  reachable from the app today: nothing deserializes into a `bool`-keyed map and the `raw_value` feature is off,
+  but the engine parses untrusted AI replies and restored backups with serde_json, so one new field type or feature
+  would have exposed it. A throwaway test reproduced 0659 on 1.0.154 (invalid UTF-8 in the error) and passed on
+  1.0.157; it was deleted afterwards. Lock-file change only otherwise; no new crates; 62 engine tests pass.
 
 - 2026-12-07: The text PDFKit reads from a PDF (`Host.pdfText` in `Engine.swift`) is capped at the 60 MB lesson
   limit, like a .docx. The 12-03 move to PDFKit capped the file but not its text, and page text is usually
