@@ -37,13 +37,18 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-08 **Branch state.** `main` now includes every fix up to 12-07 (`da6037c`). `daily-review` has only the
-  12-08 serde_json upgrade on top of it, waiting for approval.
+- 2026-12-09 **Branch state.** `main` now includes every fix up to 12-08 (`0746903`). `daily-review` has only the
+  12-09 Keychain fix on top of it, waiting for approval.
+- 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
+  macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
+  lock the login keychain (`security lock-keychain`), relaunch, cancel the unlock prompt, then paste a new Gemini key:
+  Settings should show "The Keychain could not be read…" and, after unlocking and relaunching, the GitHub token
+  must still be there. Also check that saving and removing keys still works normally with no extra prompts.
 - 2026-12-06 **Dependency audit works now.** `git clone --depth 1 https://github.com/rustsec/advisory-db` succeeds
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-09. The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -78,6 +83,15 @@ How to use it:
    regenerated or the engine is used as a library: `tokio = "1"` (RUSTSEC fixes need >= 1.54.1, lock has 1.54.1),
    `rand = "0.8"` (>= 0.8.6, lock 0.8.8), `zip = "9"` (>= 9.0.5, lock 9.5.0). Set each floor to the locked version;
    `cargo update` should then change nothing.
+8. **A failed database read looks like "nothing stored" and is then saved over** (found 12-09, variant of the 12-09
+   Keychain fix, low likelihood: needs SQLite to fail a read, e.g. busy or I/O error). `Store::kv_get` turns every
+   error into `None`. `Core::new` then starts from default settings, and the next settings change saves defaults
+   over the person's settings; `routine::recent_fires` resets the hourly count of scheduled-task fires, so the
+   hourly cap no longer holds (fail-open); `stash_put` drops stashed results. Plan: make `kv_get` return
+   `Result<Option<T>>` (or add a strict variant) and refuse to save settings when the read failed.
+9. **`gh auth token` is not killed when it times out** (found 12-09, low). `routine::gh_token` wraps
+   `Command::output()` in a 10 s `timeout`, but tokio does not kill the child on drop unless `kill_on_drop(true)`
+   is set, so a hung `gh` keeps running after the app gives up on it. One-line fix.
 
 ## Not checked yet
 
@@ -85,6 +99,16 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-09: A Keychain that could not be read no longer looks like "no keys saved" (`engine/src/keys.rs`). Any
+  read error at launch (access denied, keychain locked, prompt cancelled) gave an empty key map, and the next
+  "save key" wrote that map plus the new key over the Keychain item, erasing every other stored key (say the GitHub
+  token while pasting a Gemini key); removing a key with an empty map deleted the whole item. Now only
+  `errSecItemNotFound` means "none saved", other errors are errors, and `keys::update` changes one key on top of a
+  fresh Keychain read, so a failed read stops the save instead of overwriting. Saves are serialized, a failed save no
+  longer drops the old key from memory, and removing a key now reports a Keychain failure instead of claiming
+  success. An item that reads but is not a key map still counts as empty, as before, so it can be replaced. Built
+  and the 62 engine tests pass; not run against a real Keychain (see the note above).
 
 - 2026-12-08: `serde_json` moved from 1.0.154 to 1.0.157, and `Cargo.toml` now requires at least 1.0.157 so a
   regenerated lock cannot fall back. This fixes three advisories published 12-06: RUSTSEC-2026-0659 (an error

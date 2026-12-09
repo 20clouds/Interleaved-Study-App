@@ -93,13 +93,13 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
             if p == "routine" && !key.starts_with("sk-ant-oat01-") {
                 return Ok(json!({ "ok": false, "error": "That does not look like a task token: it should start with sk-ant-oat01-. Copy the whole token again (the first letter is easy to miss)." }));
             }
-            let all = { let mut c = app.lock(); c.secrets.insert(p.clone(), key); c.secrets.clone() };
-            if let Err(e) = tokio::task::spawn_blocking(move || keys::save(&all)).await.unwrap_or_else(|e| Err(e.to_string())) {
-                app.lock().secrets.remove(&p);
+            let (name, value) = (p.clone(), key.clone());
+            if let Err(e) = tokio::task::spawn_blocking(move || keys::update(&name, Some(&value))).await.unwrap_or_else(|e| Err(e.to_string())) {
                 return Ok(json!({ "ok": false, "error": e }));
             }
             {
                 let mut c = app.lock();
+                c.secrets.insert(p, key);
                 let waiting_on_key = c.q.pause_reason.as_deref().is_some_and(|r| r.contains("API key") || r.contains("token") || r.contains("GitHub"));
                 if waiting_on_key && c.q.rate_limit.is_none() && c.active_key().is_some() { c.queue_resume(); }
             }
@@ -109,8 +109,9 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
         "clearKey" => {
             let p = opt_s(a, 0).unwrap_or_else(|| app.lock().settings.ai.provider.clone());
             if !SECRETS.contains(&p.as_str()) { return Err("Unknown provider.".into()) }
-            let all = { let mut c = app.lock(); c.secrets.remove(&p); c.secrets.clone() };
-            let _ = tokio::task::spawn_blocking(move || keys::save(&all)).await;
+            let name = p.clone();
+            tokio::task::spawn_blocking(move || keys::update(&name, None)).await.unwrap_or_else(|e| Err(e.to_string()))?;
+            app.lock().secrets.remove(&p);
             app.kick();
             DONE
         }

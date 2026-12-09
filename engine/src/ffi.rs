@@ -70,7 +70,9 @@ pub extern "C" fn is_start(data_dir: *const c_char, on_event: EventFn, on_host: 
         alert: Arc::new(move |title, body| send(on_event, "alert", &json!({ "title": title, "body": body }))),
     };
     let mut core = Core::new(st, fx);
-    core.secrets = keys::load();
+    // Unreadable at launch (access denied, Keychain locked): start without keys. Saving one reads the Keychain again
+    // first, so this empty copy never overwrites what it holds.
+    core.secrets = keys::load().unwrap_or_default();
     core.name_courses_by_code();
     core.snapshot_today();
     core.queue_start();
