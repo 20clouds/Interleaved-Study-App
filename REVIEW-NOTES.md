@@ -37,8 +37,8 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-09 **Branch state.** `main` now includes every fix up to 12-08 (`0746903`). `daily-review` has only the
-  12-09 Keychain fix on top of it, waiting for approval.
+- 2026-12-09 **Branch state.** `main` now includes every fix up to 12-08 (`0746903`). `daily-review` has the 12-09
+  Keychain fix and the 12-10 database-read fix on top of it, waiting for approval. `main` had no new push on 12-10.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
   lock the login keychain (`security lock-keychain`), relaunch, cancel the unlock prompt, then paste a new Gemini key:
@@ -48,7 +48,7 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-09. The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10. The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -83,15 +83,18 @@ How to use it:
    regenerated or the engine is used as a library: `tokio = "1"` (RUSTSEC fixes need >= 1.54.1, lock has 1.54.1),
    `rand = "0.8"` (>= 0.8.6, lock 0.8.8), `zip = "9"` (>= 9.0.5, lock 9.5.0). Set each floor to the locked version;
    `cargo update` should then change nothing.
-8. **A failed database read looks like "nothing stored" and is then saved over** (found 12-09, variant of the 12-09
-   Keychain fix, low likelihood: needs SQLite to fail a read, e.g. busy or I/O error). `Store::kv_get` turns every
-   error into `None`. `Core::new` then starts from default settings, and the next settings change saves defaults
-   over the person's settings; `routine::recent_fires` resets the hourly count of scheduled-task fires, so the
-   hourly cap no longer holds (fail-open); `stash_put` drops stashed results. Plan: make `kv_get` return
-   `Result<Option<T>>` (or add a strict variant) and refuse to save settings when the read failed.
-9. **`gh auth token` is not killed when it times out** (found 12-09, low). `routine::gh_token` wraps
+8. **`gh auth token` is not killed when it times out** (found 12-09, low). `routine::gh_token` wraps
    `Command::output()` in a 10 s `timeout`, but tokio does not kill the child on drop unless `kill_on_drop(true)`
    is set, so a hung `gh` keeps running after the app gives up on it. One-line fix.
+
+9. **More reads that a failure turns into "nothing stored" and then saves over** (found 12-10, variants of the
+   12-10 fix, low likelihood: all need SQLite to fail a read). Use `Store::kv_try` for each:
+   `routine::resume` reads `routinePending` with `kv_get(..).unwrap_or_default()` and then `persist` saves the empty
+   in-flight list over it, so batches already sent are forgotten and their answers never collected (highest of
+   these). Restoring a backup (`commands.rs`, "Replace all data") reads the restored `settings` the same way and
+   saves defaults over them. `QueueState::save_caps` (`queue.rs`) drops every other model's saved limits.
+   `Core::add_job` reads `jobSeq` and only loses strict ordering (lowest). Wider still: `Store::get`, `rows` and
+   `has` also turn errors into "missing"; look at callers that write after such a read.
 
 ## Not checked yet
 
@@ -99,6 +102,17 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-10: A database read that fails no longer counts as "nothing stored" where the result is saved back.
+  `Store::kv_try` returns an error for a failed SQLite read (`kv_get` is now a thin wrapper over it). At launch,
+  `Core::new` saved default settings over the person's own whenever reading `settings` failed (busy database, I/O
+  error), and the session the same way on the next change; now the engine does not start and the app shows its
+  existing "could not open its library" alert. The scheduled task's hourly limit (28 fires) failed open: an
+  unreadable `routineFires` list became an empty list, was cached for the life of the app and saved over the real
+  one, so the app could fire past Claude's limit. Now nothing is sent while the list cannot be read (it retries each
+  minute and the queue page shows "holding"). Stashing an answer no longer wipes the other stashed answers when
+  the stash cannot be read. A value that reads but is not the expected type still counts as empty, as before. New
+  test `an_unreadable_database_is_not_taken_for_empty_settings`.
 
 - 2026-12-09: A Keychain that could not be read no longer looks like "no keys saved" (`engine/src/keys.rs`). Any
   read error at launch (access denied, keychain locked, prompt cancelled) gave an empty key map, and the next

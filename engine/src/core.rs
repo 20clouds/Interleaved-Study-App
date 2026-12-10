@@ -88,10 +88,12 @@ pub struct AddTopic {
 }
 
 impl Core {
-    pub fn new(store: Store, fx: Fx) -> Core {
-        let raw = settings::merge_settings(store.kv_get::<Value>("settings").as_ref());
+    /// Fails when the saved settings or session cannot be read: starting from defaults would save them over the
+    /// person's own (settings are saved below, the session on the next change).
+    pub fn new(store: Store, fx: Fx) -> rusqlite::Result<Core> {
+        let raw = settings::merge_settings(store.kv_try::<Value>("settings")?.as_ref());
         let typed = settings::typed(&raw);
-        let session = store.kv_get::<SessionState>("session").filter(|s| s.active);
+        let session = store.kv_try::<SessionState>("session")?.filter(|s| s.active);
         let user_paused = store.kv_get::<bool>("queuePaused").unwrap_or(false);
         let rate_limit = if user_paused { store.kv_get::<RateLimitInfo>("rateLimit") } else { None };
         let mut c = Core {
@@ -99,7 +101,7 @@ impl Core {
             q: QueueState { user_paused, rate_limit, ..Default::default() },
         };
         c.save_settings();
-        c
+        Ok(c)
     }
 
     pub fn now(&self) -> f64 { now_ms() }

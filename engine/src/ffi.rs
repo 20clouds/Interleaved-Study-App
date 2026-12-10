@@ -35,7 +35,7 @@ fn send(f: EventFn, ev: &str, payload: &Value) {
 }
 
 /// Open the library in `data_dir` and start the queue and the one-second timer. Returns false when the database
-/// cannot be opened; calling it again after a success does nothing.
+/// cannot be opened or its settings read; calling it again after a success does nothing.
 #[no_mangle]
 pub extern "C" fn is_start(data_dir: *const c_char, on_event: EventFn, on_host: host::HostFn) -> bool {
     if ENGINE.get().is_some() { return true }
@@ -69,7 +69,7 @@ pub extern "C" fn is_start(data_dir: *const c_char, on_event: EventFn, on_host: 
         // The app posts the notification and bounces or badges the Dock as Settings say.
         alert: Arc::new(move |title, body| send(on_event, "alert", &json!({ "title": title, "body": body }))),
     };
-    let mut core = Core::new(st, fx);
+    let Ok(mut core) = Core::new(st, fx) else { return false };
     // Unreadable at launch (access denied, Keychain locked): start without keys. Saving one reads the Keychain again
     // first, so this empty copy never overwrites what it holds.
     core.secrets = keys::load().unwrap_or_default();

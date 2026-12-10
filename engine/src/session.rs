@@ -370,7 +370,7 @@ mod tests {
     use crate::store::Store;
 
     fn core_with_topics(n: usize) -> Core {
-        let c = Core::new(Store::memory(), Fx::default());
+        let c = Core::new(Store::memory(), Fx::default()).unwrap();
         for i in 0..n {
             let mut t = c.new_topic("d1", "c1", &format!("Topic {i}"));
             t.ord = i as f64;

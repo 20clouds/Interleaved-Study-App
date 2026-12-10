@@ -125,9 +125,16 @@ impl Store {
         let _ = self.conn.execute("DELETE FROM texts WHERE id = ?1", params![id]);
     }
 
+    /// A value that may be missing or unreadable; use `kv_try` when an unreadable value must not be saved over.
     pub fn kv_get<T: DeserializeOwned>(&self, k: &str) -> Option<T> {
-        let s: Option<String> = self.conn.prepare_cached("SELECT v FROM kv WHERE k = ?1").ok()?.query_row(params![k], |r| r.get(0)).optional().ok()?;
-        serde_json::from_str(&s?).ok()
+        self.kv_try(k).ok().flatten()
+    }
+
+    /// `Ok(None)` when nothing is stored, or what is stored is not a `T`; `Err` when the database could not be read
+    /// (busy, I/O error), which must not be mistaken for "nothing stored".
+    pub fn kv_try<T: DeserializeOwned>(&self, k: &str) -> rusqlite::Result<Option<T>> {
+        let s: Option<String> = self.conn.prepare_cached("SELECT v FROM kv WHERE k = ?1")?.query_row(params![k], |r| r.get(0)).optional()?;
+        Ok(s.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
     pub fn kv_set<T: Serialize>(&self, k: &str, v: &T) {
@@ -244,6 +251,19 @@ mod tests {
         assert_eq!(st.kv_get::<f64>("jobSeq"), Some(2.0));
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_database_is_not_taken_for_empty_settings() {
+        let st = Store::memory();
+        st.kv_set("settings", &json!({ "theme": "dark" }));
+        st.kv_set("notJson", &"text");
+        assert_eq!(st.kv_try::<f64>("missing").unwrap(), None);
+        assert_eq!(st.kv_try::<f64>("notJson").unwrap(), None);
+        // Stands in for a busy or failing database: the read itself errors.
+        st.conn.execute_batch("ALTER TABLE kv RENAME TO kv_gone").unwrap();
+        assert!(st.kv_try::<Value>("settings").is_err());
+        assert!(crate::core::Core::new(st, crate::core::Fx::default()).is_err());
     }
 
     #[test]

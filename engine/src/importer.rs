@@ -331,7 +331,7 @@ mod tests {
         std::fs::write(&file, b"\x89PNG\r\n\x1a\n fake picture body").unwrap();
         let copy = dir.join("Board copy.png");
         std::fs::copy(&file, &copy).unwrap();
-        let c = Core::new(Store::memory(), Fx::default());
+        let c = Core::new(Store::memory(), Fx::default()).unwrap();
         let course = c.create_course("BIO").unwrap().id;
         let paths = vec![file.to_string_lossy().to_string()];
         let r = apply(&c, &paths, read_all(&paths), false, Some(&course)).unwrap();
@@ -355,7 +355,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("BIO101 - Cells.md");
         std::fs::write(&file, "# Cells\n\nCells are the basic unit of life and every organism is made of them.\n\n## Membranes\n\nThe membrane controls what enters and leaves the cell at all times.\n").unwrap();
-        let c = Core::new(Store::memory(), Fx::default());
+        let c = Core::new(Store::memory(), Fx::default()).unwrap();
         let paths = vec![dir.to_string_lossy().to_string()];
         let r = apply(&c, &paths, read_all(&paths), false, None).unwrap();
         assert_eq!((r.added, r.errors.len()), (1, 0));
