@@ -37,8 +37,9 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-09 **Branch state.** `main` now includes every fix up to 12-08 (`0746903`). `daily-review` has the 12-09
-  Keychain fix and the 12-10 database-read fix on top of it, waiting for approval. `main` had no new push on 12-10.
+- 2026-12-11 **Branch state.** `main` now includes every fix up to 12-08 (`0746903`). `daily-review` has the 12-09
+  Keychain fix, the 12-10 database-read fix and the 12-11 in-flight batches fix on top of it, waiting for approval.
+  `main` had no new push on 12-10 or 12-11.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
   lock the login keychain (`security lock-keychain`), relaunch, cancel the unlock prompt, then paste a new Gemini key:
@@ -48,7 +49,7 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10. The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10 and 12-11. The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -87,14 +88,16 @@ How to use it:
    `Command::output()` in a 10 s `timeout`, but tokio does not kill the child on drop unless `kill_on_drop(true)`
    is set, so a hung `gh` keeps running after the app gives up on it. One-line fix.
 
-9. **More reads that a failure turns into "nothing stored" and then saves over** (found 12-10, variants of the
-   12-10 fix, low likelihood: all need SQLite to fail a read). Use `Store::kv_try` for each:
-   `routine::resume` reads `routinePending` with `kv_get(..).unwrap_or_default()` and then `persist` saves the empty
-   in-flight list over it, so batches already sent are forgotten and their answers never collected (highest of
-   these). Restoring a backup (`commands.rs`, "Replace all data") reads the restored `settings` the same way and
-   saves defaults over them. `QueueState::save_caps` (`queue.rs`) drops every other model's saved limits.
-   `Core::add_job` reads `jobSeq` and only loses strict ordering (lowest). Wider still: `Store::get`, `rows` and
-   `has` also turn errors into "missing"; look at callers that write after such a read.
+9. **More reads that a failure turns into "nothing stored" and then saves over** (found 12-10 and 12-11, variants
+   of the 12-10 and 12-11 fixes, low likelihood: all need SQLite to fail a read). Use `Store::kv_try` for the kv ones:
+   restoring a backup (`commands.rs`, "Replace all data") reads the restored `settings` with
+   `kv_get(..).unwrap_or(json!({}))` and saves defaults over them (highest of these). `QueueState::save_caps`
+   (`queue.rs`) drops every other model's saved limits. `Core::add_daily` and `Core::set_day_goal` (`core.rs`)
+   read today's `daily` row with `store.get(..).unwrap_or(empty)` and put it back, so a failed read resets the day's
+   study minutes, topic count and goal (found 12-11; needs a `get_try` like `kv_try`). `Core::new` reads
+   `queuePaused` with `unwrap_or(false)`, so a failed read starts a queue the person had paused (fail-open, found
+   12-11, low). `Core::add_job` reads `jobSeq` and only loses strict ordering (lowest). Wider still: `Store::all`,
+   `rows` and `has` also turn errors into "missing"; look at callers that write after such a read.
 
 ## Not checked yet
 
@@ -102,6 +105,19 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-11: The scheduled task's in-flight batches survive a launch where their saved list cannot be read
+  (`routine::resume`). It read `routinePending` with `kv_get(..).unwrap_or_default()`, so a failed read (busy
+  database, I/O error) looked like "nothing in flight": the empty list was saved over the real one, and
+  `sweep_files` then deleted the `files-<id>` attachment branch on GitHub of every batch still running, so those
+  runs lost their attachments, their answers were never collected and their requests were sent again (spending the
+  hourly limit of 28 fires). Now `resume` reads with `kv_try`; when that fails it tries again every minute, and
+  `persist` saves nothing until the list has been read (the new `Hub::adopted`). Batches fired in the meantime are
+  kept in memory and saved together with the old ones once it reads. A normal launch behaves as before (the list
+  is read at once, before the queue starts). Known limit: while the list is unreadable, a request whose batch is in
+  it is sent again, as before. New test `an_unreadable_pending_list_is_not_saved_over` fails on the old code (the
+  saved batch is replaced) and passes; all 64 engine tests pass, clippy shows the same 19 old warnings. No Swift
+  changes.
 
 - 2026-12-10: A database read that fails no longer counts as "nothing stored" where the result is saved back.
   `Store::kv_try` returns an error for a failed SQLite read (`kv_get` is now a thin wrapper over it). At launch,

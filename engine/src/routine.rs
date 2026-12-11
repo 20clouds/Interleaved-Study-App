@@ -110,6 +110,8 @@ pub struct Hub {
     guide_ok: Option<String>,
     gh_token: Option<String>,
     private_repo: Option<String>,
+    /// The batches saved before the last quit have been read back; until then `persist` must not save over them.
+    adopted: bool,
 }
 
 fn hub(app: &AppRef) -> std::sync::MutexGuard<'_, Hub> {
@@ -407,7 +409,11 @@ fn resolve(app: &AppRef, id: &str, answer: Answer) {
 }
 
 fn persist(app: &AppRef) {
-    let list: Vec<Batch> = hub(app).inflight.values().cloned().collect();
+    let list: Vec<Batch> = {
+        let h = hub(app);
+        if !h.adopted { return }
+        h.inflight.values().cloned().collect()
+    };
     app.lock().store.kv_set("routinePending", &list);
 }
 
@@ -673,17 +679,36 @@ async fn poll(app: AppRef, b: Batch) {
 }
 
 /// After a restart: keep waiting for the batches that were already fired.
+///
+/// A saved list that cannot be read is not "nothing in flight": saving would put an empty list over it, and the
+/// sweep would delete the attachments of batches still running. It is read again every minute until it can be.
 pub fn resume(app: &AppRef) {
-    let (list, mailbox) = { let c = app.lock(); (c.store.kv_get::<Vec<Batch>>("routinePending").unwrap_or_default(), c.settings.ai.routine.repo.clone()) };
+    if adopt(app) { return }
+    let app = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(UNREADABLE_RETRY).await;
+            if adopt(&app) { break }
+        }
+    });
+}
+
+/// Pick up the saved batches; `false` when they cannot be read.
+fn adopt(app: &AppRef) -> bool {
+    let (read, mailbox) = { let c = app.lock(); (c.store.kv_try::<Vec<Batch>>("routinePending"), c.settings.ai.routine.repo.clone()) };
+    let Ok(list) = read else { return false };
     let now = now_ms();
-    for b in list {
+    for b in list.unwrap_or_default() {
         // Too old, or not a batch this app sent to the mailbox it uses now: dropped, never polled or tidied.
         if !b.trusted(&mailbox, now) { continue }
         hub(app).inflight.insert(b.id.clone(), b.clone());
         tokio::spawn(poll(app.clone(), b));
     }
+    // Batches fired while the list was unreadable are saved along with it.
+    hub(app).adopted = true;
     persist(app);
     tokio::spawn(sweep_files(app.clone()));
+    true
 }
 
 /// After a crash or a batch given up on: file branches no batch is waiting for are deleted.
@@ -790,6 +815,42 @@ mod tests {
         assert!(!b("3f2a9c1e7b4d", "me/box", "../../x#", now).trusted("me/box", now));
         assert!(!b("3f2a9c1e7b4d", "me/box", &req, now + 3_600_000.0).trusted("me/box", now));
         assert!(!b("3f2a9c1e7b4d", "me/box", &req, now - 7.0 * 3_600_000.0).trusted("me/box", now));
+    }
+
+    #[test]
+    fn an_unreadable_pending_list_is_not_saved_over() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _rt = rt.enter();
+        let dir = std::env::temp_dir().join(format!("is-routine-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.sqlite");
+        let now = now_ms();
+        let b = |id: &str| Batch { id: id.into(), repo: "me/box".into(), reqs: vec![request_id("s", id)], fired_at: now, url: None, files: true };
+        let ids = |app: &AppRef| {
+            let mut v: Vec<String> = app.lock().store.kv_get::<Vec<Batch>>("routinePending").unwrap_or_default().into_iter().map(|b| b.id).collect();
+            v.sort();
+            v
+        };
+        let st = crate::store::Store::open(&file).unwrap();
+        st.kv_set("routinePending", &vec![b("3f2a9c1e7b4d")]);
+        let mut core = crate::core::Core::new(st, crate::core::Fx::default()).unwrap();
+        core.settings.ai.routine.repo = "me/box".into();
+        let app = crate::queue::App::new(core, dir.clone());
+        // Stands in for a read that fails at launch (busy database, I/O error) and works again later.
+        let other = rusqlite::Connection::open(&file).unwrap();
+        other.execute_batch("ALTER TABLE kv RENAME TO kv_gone").unwrap();
+        resume(&app);
+        other.execute_batch("ALTER TABLE kv_gone RENAME TO kv").unwrap();
+        assert!(hub(&app).inflight.is_empty());
+        // A batch fired meanwhile must not replace the one saved before the restart...
+        hub(&app).inflight.insert("a1b2c3d4e5f6".into(), b("a1b2c3d4e5f6"));
+        persist(&app);
+        assert_eq!(ids(&app), ["3f2a9c1e7b4d"]);
+        // ...and once the list reads again, both are kept.
+        assert!(adopt(&app));
+        assert_eq!(ids(&app), ["3f2a9c1e7b4d", "a1b2c3d4e5f6"]);
+        drop((app, other, rt));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
