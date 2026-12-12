@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 
 /// State about this Mac's scheduled-task mailbox (batches in flight, answers kept for later, recent fires). It acts
@@ -28,6 +28,8 @@ fn coll(c: &str) -> &'static str {
 pub struct Store {
     conn: Connection,
     depth: Cell<u32>,
+    /// The first write that failed in the open transaction; once set, the rest of it is skipped and rolled back.
+    failed: RefCell<Option<String>>,
 }
 
 impl Store {
@@ -55,7 +57,7 @@ impl Store {
              CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(id UNINDEXED, name, body, tokenize = 'porter unicode61');",
         )?;
         conn.set_prepared_statement_cache_capacity(96);
-        Ok(Store { conn, depth: Cell::new(0) })
+        Ok(Store { conn, depth: Cell::new(0), failed: RefCell::new(None) })
     }
 
     fn rows(&self, sql: &str, p: impl rusqlite::Params) -> Vec<String> {
@@ -98,7 +100,15 @@ impl Store {
     }
 
     pub fn put_value(&self, c: &str, v: &Value) {
-        let _ = self.try_put_value(c, v);
+        self.write(|| self.try_put_value(c, v));
+    }
+
+    /// Outside a transaction a failed write is dropped, as it always was. Inside one it fails the transaction: SQLite
+    /// may already have undone it by itself (a full disk, an I/O error), so later writes would land one by one.
+    fn write(&self, w: impl FnOnce() -> rusqlite::Result<()>) {
+        if self.depth.get() == 0 { let _ = w(); return }
+        if self.failed.borrow().is_some() { return }
+        if let Err(e) = w() { *self.failed.borrow_mut() = Some(e.to_string()); }
     }
 
     /// A record without a string `id` is skipped, not an error.
@@ -113,7 +123,7 @@ impl Store {
     }
 
     pub fn del(&self, c: &str, id: &str) {
-        let _ = self.conn.execute(&format!("DELETE FROM {} WHERE id = ?1", coll(c)), params![id]);
+        self.write(|| self.conn.execute(&format!("DELETE FROM {} WHERE id = ?1", coll(c)), params![id]).map(drop));
     }
 
     pub fn get_text(&self, id: &str) -> Option<String> {
@@ -121,7 +131,7 @@ impl Store {
     }
 
     pub fn put_text(&self, id: &str, text: &str) {
-        let _ = self.try_put_text(id, text);
+        self.write(|| self.try_put_text(id, text));
     }
 
     fn try_put_text(&self, id: &str, text: &str) -> rusqlite::Result<()> {
@@ -129,7 +139,7 @@ impl Store {
     }
 
     pub fn del_text(&self, id: &str) {
-        let _ = self.conn.execute("DELETE FROM texts WHERE id = ?1", params![id]);
+        self.write(|| self.conn.execute("DELETE FROM texts WHERE id = ?1", params![id]).map(drop));
     }
 
     /// A value that may be missing or unreadable; use `kv_try` when an unreadable value must not be saved over.
@@ -146,7 +156,7 @@ impl Store {
 
     pub fn kv_set<T: Serialize>(&self, k: &str, v: &T) {
         match serde_json::to_string(v) {
-            Ok(s) if s != "null" => { let _ = self.kv_put(k, &s); }
+            Ok(s) if s != "null" => self.write(|| self.kv_put(k, &s)),
             _ => self.kv_del(k),
         }
     }
@@ -156,11 +166,11 @@ impl Store {
     }
 
     pub fn kv_del(&self, k: &str) {
-        let _ = self.conn.execute("DELETE FROM kv WHERE k = ?1", params![k]);
+        self.write(|| self.conn.execute("DELETE FROM kv WHERE k = ?1", params![k]).map(drop));
     }
 
     pub fn index(&self, id: &str, name: &str, body: &str) {
-        let _ = self.try_index(id, name, body);
+        self.write(|| self.try_index(id, name, body));
     }
 
     fn try_index(&self, id: &str, name: &str, body: &str) -> rusqlite::Result<()> {
@@ -169,7 +179,7 @@ impl Store {
     }
 
     pub fn unindex(&self, id: &str) {
-        let _ = self.conn.execute("DELETE FROM fts WHERE id = ?1", params![id]);
+        self.write(|| self.conn.execute("DELETE FROM fts WHERE id = ?1", params![id]).map(drop));
     }
 
     pub fn search(&self, q: &str, limit: usize) -> Vec<String> {
@@ -179,21 +189,48 @@ impl Store {
         self.rows("SELECT id FROM fts WHERE fts MATCH ?1 ORDER BY rank LIMIT ?2", params![toks.join(" "), limit as i64])
     }
 
-    /// Run `f` in one transaction (nested calls join the outer one). If `f` panics, its writes are rolled back and
-    /// the store leaves the transaction: the engine answers that call with an error and keeps running, and every
-    /// later write would otherwise join a transaction that is never committed and be lost when the app quits.
+    /// Run `f` in one transaction (nested calls join the outer one), all or nothing: when a write in it fails, the
+    /// rest are skipped and none is saved. If `f` panics, its writes are rolled back and the store leaves the
+    /// transaction: the engine answers that call with an error and keeps running, and every later write would
+    /// otherwise join a transaction that is never committed and be lost when the app quits.
     pub fn tx<R>(&self, f: impl FnOnce() -> R) -> R {
-        struct End<'a> { store: &'a Store, began: bool }
-        impl Drop for End<'_> {
-            fn drop(&mut self) {
-                self.store.depth.set(0);
-                if self.began { let _ = self.store.conn.execute_batch(if std::thread::panicking() { "ROLLBACK" } else { "COMMIT" }); }
+        self.run_tx(f).0
+    }
+
+    /// Like `tx`, but says whether it was saved: `Err` means nothing `f` wrote was kept.
+    pub fn try_tx<R>(&self, f: impl FnOnce() -> R) -> Result<R, String> {
+        match self.run_tx(f) {
+            (r, None) => Ok(r),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
+    fn run_tx<R>(&self, f: impl FnOnce() -> R) -> (R, Option<String>) {
+        struct OnPanic<'a>(&'a Store);
+        impl Drop for OnPanic<'_> {
+            fn drop(&mut self) { if std::thread::panicking() { self.0.end(false); } }
+        }
+        if self.depth.get() > 0 { let r = f(); return (r, self.failed.borrow().clone()) }
+        self.depth.set(1);
+        if let Err(e) = self.conn.execute_batch("BEGIN") { *self.failed.borrow_mut() = Some(e.to_string()); }
+        let _guard = OnPanic(self);
+        let r = f();
+        (r, self.end(true))
+    }
+
+    /// Leave the transaction: commit when asked and nothing failed, otherwise roll back. A commit that fails is
+    /// rolled back too, so the connection never stays inside a transaction that later writes would silently join.
+    fn end(&self, commit: bool) -> Option<String> {
+        self.depth.set(0);
+        let mut failed = self.failed.take();
+        if commit && failed.is_none() {
+            match self.conn.execute_batch("COMMIT") {
+                Ok(()) => return None,
+                Err(e) => failed = Some(e.to_string()),
             }
         }
-        if self.depth.get() > 0 { return f() }
-        let _end = End { store: self, began: self.conn.execute_batch("BEGIN").is_ok() };
-        self.depth.set(1);
-        f()
+        if !self.conn.is_autocommit() { let _ = self.conn.execute_batch("ROLLBACK"); }
+        failed
     }
 
     pub fn dump(&self) -> Value {
@@ -293,6 +330,45 @@ mod tests {
         assert_eq!(st.all::<Value>("topics").len(), 50);
         assert_eq!((st.get_text("topic:t1"), st.kv_get::<Value>("settings")), (None, None));
         drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_import_that_cannot_be_written_changes_nothing() {
+        use crate::importer::{apply, read_all};
+        let dir = std::env::temp_dir().join(format!("is-store-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lesson = dir.join("BIO101 - Cells.md");
+        std::fs::write(&lesson, "# Cells\n\nCells are the basic unit of life and every organism is made of them.\n").unwrap();
+        let c = crate::core::Core::new(Store::open(&dir.join("t.sqlite")).unwrap(), crate::core::Fx::default()).unwrap();
+        let import = |p: &std::path::Path| { let ps = vec![p.to_string_lossy().to_string()]; apply(&c, &ps, read_all(&ps), false, None).unwrap() };
+        assert_eq!(import(&lesson).added, 1);
+        let library = |st: &Store| (st.all::<Value>("courses"), st.all::<Value>("docs"), st.all::<Value>("topics"), st.dump()["texts"].clone(), st.search("cells", 50));
+        let before = library(&c.store);
+        // Each version has hundreds of topics, far more than the database may grow by (it stands in for a full disk).
+        let big = (0..400).map(|i| format!("# Part {i}\n\n{}\n", "Mitochondria make energy for the cell. ".repeat(60))).collect::<String>();
+        let pages: i64 = c.store.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        c.store.conn.execute_batch(&format!("PRAGMA max_page_count = {}", pages + 40)).unwrap();
+        std::fs::write(&lesson, &big).unwrap();
+        let other = dir.join("CHM110 - Bonds.md");
+        std::fs::write(&other, big.replace("Mitochondria", "Electrons")).unwrap();
+        for f in [&lesson, &other] {
+            let r = import(f);
+            assert_eq!((r.added, r.replaced, r.errors.len()), (0, 0, 1));
+            assert!(r.errors[0].error.contains("Nothing was changed"));
+            assert!(c.store.conn.is_autocommit());
+            assert_eq!(library(&c.store), before);
+        }
+        // Writes after a failed one are saved as usual, and with room the same imports go through whole.
+        c.store.kv_set("after", &1.0);
+        c.store.conn.execute_batch("PRAGMA max_page_count = 1073741823").unwrap();
+        assert_eq!((import(&lesson).replaced, import(&other).added), (1, 1));
+        let saved = Store::open(&dir.join("t.sqlite")).unwrap();
+        assert_eq!(saved.kv_get::<f64>("after"), Some(1.0));
+        assert_eq!(saved.all::<Value>("docs").len(), 2);
+        assert_eq!(saved.all::<Value>("topics").len(), c.store.all::<Value>("topics").len());
+        assert!(saved.all::<Value>("topics").len() > 200);
+        drop((c, saved));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

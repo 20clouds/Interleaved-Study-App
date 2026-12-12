@@ -239,7 +239,7 @@ pub fn apply(c: &Core, paths: &[String], files: Vec<ReadFile>, confirm: bool, co
                 res.needs_confirm.push(ImportChange { path, doc_id: e.id.clone(), title: e.title.clone(), with_history });
                 continue;
             }
-            c.store.tx(|| {
+            let saved = c.store.try_tx(|| {
                 for j in c.store.by_parent::<Job>("jobs", &e.id) { if j.status != "running" { c.store.del("jobs", &j.id); } }
                 for w in c.store.by_parent::<serde_json::Value>("wins", &e.id) { if let Some(id) = w["id"].as_str() { c.store.del("wins", id); } }
                 let mut doc = e.clone();
@@ -265,30 +265,39 @@ pub fn apply(c: &Core, paths: &[String], files: Vec<ReadFile>, confirm: bool, co
                     c.store.put("docs", &doc);
                 }
             });
-            res.replaced += 1;
-            res.doc_ids.push(e.id);
+            match saved {
+                Ok(()) => { res.replaced += 1; res.doc_ids.push(e.id); }
+                Err(err) => res.errors.push(not_saved(path, &err)),
+            }
             continue;
         }
-        let course = match &target { Some(t) => t.clone(), None => c.ensure_course(&course_for(&f.path)) };
-        let name = file_name(&f.path);
-        let stem = f.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let doc = Doc {
-            id: uid(), course_id: course.id.clone(), title: rx!(r"_+").replace_all(&stem, " ").trim().to_string(), title_locked: None, file_name: name, path,
-            ext: ext_of(&f.path), hash, words: prep.words, para_count: prep.paras.len() as i64, windows: 0, wins_done: 0, status: "awaiting".into(),
-            error: None, import_note: if sent_as_file { None } else { note.map(|n| n.to_string()) }, created_at: now, updated_at: now,
-            file_hash: Some(info.hash.clone()), file_bytes: Some(info.bytes), pages: info.pages,
-            needs_reading: if unread { Some(true) } else { None }, read_by_ai: None,
-        };
-        c.store.tx(|| {
+        let saved = c.store.try_tx(|| {
+            let course = match &target { Some(t) => t.clone(), None => c.ensure_course(&course_for(&f.path)) };
+            let stem = f.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let doc = Doc {
+                id: uid(), course_id: course.id.clone(), title: rx!(r"_+").replace_all(&stem, " ").trim().to_string(), title_locked: None, file_name: file_name(&f.path),
+                path: path.clone(), ext: ext_of(&f.path), hash, words: prep.words, para_count: prep.paras.len() as i64, windows: 0, wins_done: 0,
+                status: "awaiting".into(), error: None, import_note: if sent_as_file { None } else { note.map(|n| n.to_string()) }, created_at: now, updated_at: now,
+                file_hash: Some(info.hash.clone()), file_bytes: Some(info.bytes), pages: info.pages,
+                needs_reading: if unread { Some(true) } else { None }, read_by_ai: None,
+            };
             c.store.put("docs", &doc);
             c.save_doc_prep(&doc.id, &stored);
             c.replace_doc_topics(&doc.id, c.provisional_items(&doc, &stored));
+            doc.id
         });
-        res.added += 1;
-        res.doc_ids.push(doc.id);
+        match saved {
+            Ok(id) => { res.added += 1; res.doc_ids.push(id); }
+            Err(err) => res.errors.push(not_saved(path, &err)),
+        }
     }
     if best_effort { res.notes.push(BEST_EFFORT_NOTE.into()); }
     Ok(res)
+}
+
+/// A lesson whose writes failed (a full disk, an I/O error) was rolled back whole, so the library is as it was.
+fn not_saved(path: String, err: &str) -> PathError {
+    PathError { path, error: format!("Could not be saved ({err}). Nothing was changed; import it again once there is free disk space.") }
 }
 
 #[cfg(test)]

@@ -37,9 +37,9 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-12 **Branch state.** `main` now includes every fix up to 12-08 (`0746903`). `daily-review` has the 12-09
-  Keychain fix, the 12-10 database-read fix, the 12-11 in-flight batches fix and the 12-12 restore fix on top of it,
-  waiting for approval. `main` had no new push on 12-10, 12-11 or 12-12.
+- 2026-12-12 **Branch state.** `main` now includes every fix up to the 12-12 restore fix (`017cb00`), so the latest
+  push to `main` was that merge (12-09 to 12-12, all from this review). `daily-review` has the second 12-12 fix
+  (transactions are all or nothing) on top of it, waiting for approval.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
   lock the login keychain (`security lock-keychain`), relaunch, cancel the unlock prompt, then paste a new Gemini key:
@@ -49,56 +49,59 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11 and 12-12 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11 and twice on 12-12 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
   `plugins/post-patch-validation` is the closest and was used instead. `cargo clippy --all-targets` reports 19
-  warnings on 12-06 and 21 on 12-12, all older than 12-05; the 7 "compiling a regex in a loop" ones are false positives, because
+  warnings on 12-06 and 21 on 12-12 (still 21 after the second 12-12 fix), all older than 12-05; the 7 "compiling a regex in a loop" ones are false positives, because
   `rx!` compiles each pattern once.
 
 ## Next up
 
-1. **Every other `Store::tx` commits whatever got written** (found 12-12, variant of the 12-12 fix, medium: needs a
-   full disk or an I/O error, but then it corrupts the library quietly). `tx` ignores each statement's error and
-   always ends with `COMMIT`, and after `SQLITE_FULL` SQLite may already have rolled the whole transaction back, so
-   the writes after it run one by one outside any transaction. Seen on 12-12 with `restore`: old and new topics
-   mixed, a lesson's text and the settings deleted. Most at risk, in order: `importer::apply` (`importer.rs`, a
-   lesson, its text and topics), `Core::replace_doc_topics`, `merge_topics`, `split_topic`, `delete_course`,
-   `delete_doc` (`core.rs`), the organize result write in `jobs::read` (`jobs.rs`), then the small ones in
-   `commands.rs` (`deleteTopics`, `deleteDeadlines`, `importDeadlines`) and `enqueue_organize`/`cancel_organize`.
-   Suggested shape: a `try_tx` that rolls back on `Err` (the 12-12 `try_put_value`/`try_put_text`/`kv_put`/
-   `try_index` already exist), moved over one caller per run, starting with `importer::apply`.
-2. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
+1. **`tx` callers other than the importer do not say when they were rolled back** (found 12-12, follow-up to the
+   second 12-12 fix, low: needs a full disk or an I/O error). Since that fix every `Store::tx` is all or nothing,
+   so the library can no longer be left half written, but only `importer::apply` uses `try_tx` and tells the person.
+   The others report success for changes that were not kept: `jobs::read` (the AI's text for a scanned lesson; it
+   still queues organizing), `Core::merge_topics`, `split_topic`, `delete_course`, `delete_doc` (`core.rs`), the
+   organize result write in `Core::finalize_doc` (`core.rs`, after `replace_doc_topics`), both branches of
+   `enqueue_organize` (read and organize; they still say "queued") and `cancel_organize`, and in `commands.rs` `deleteTopics`, `deleteDeadlines` and `importDeadlines` (which
+   counts deadlines as added). Move them to `try_tx` one per run and return the error, starting with `jobs::read`.
+2. **Reads inside a transaction still read a failure as "nothing there"** (found 12-12, variant, low). Inside `tx`,
+   `Store::by_parent`/`all` return an empty list when SQLite fails the read, so `replace_doc_topics` would delete no
+   old topics and then add the new ones beside them, and the jobs/wins clean-ups would leave stale rows; all of it is
+   then committed, because no write failed. A `by_parent_try` (like `kv_try`) for the reads that decide what to
+   delete would close it.
+3. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
    warning for `settings::ROUTINE_MODEL`, which `routine.rs` already uses. Delete it.
-3. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
+4. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
    `sort_unstable_by` that should be `sort_unstable_by_key` in `commands.rs`, and a needless `format!` on the
    `/events` reply in `devbridge.rs`. Small, but fix them so new warnings stand out.
-4. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
+5. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
    on `while let Ok(msg) = rx.recv()`, so when more than 256 events queue up the receiver reports `Lagged` and the
    stream closes silently. Plan: skip ahead on `Lagged` and stop only on `Closed`.
-5. **One more per-window paragraph scan** (found 12-05, variant of the 12-05 fix, low impact).
+6. **One more per-window paragraph scan** (found 12-05, variant of the 12-05 fix, low impact).
    `organize::organize_prompt` builds each window's prompt with `o.paras.iter().filter(|p| p.id >= o.from && p.id <=
    o.to)`, so the cost is windows × paragraphs. Windows are few (thousands of words each), so this is far below the
    12-05 case, but `preprocess::para_span` now does it in two binary searches. One-line change; add no new helper.
-6. **PDF read can outgrow its size check** (found 12-06, low impact, Swift). `Host.pdfText` in `Engine.swift` checks
+7. **PDF read can outgrow its size check** (found 12-06, low impact, Swift). `Host.pdfText` in `Engine.swift` checks
    the file size, then reads it whole with `Data(contentsOf:)`, so a file that grows in between is read in full
    before the second size check. Only a local file the person picked can do this. Read through a `FileHandle`
    with `read(upToCount: maxBytes + 1)` instead. It cannot be built here, so keep the change small.
-7. **The PDF is read twice** (found 12-07, low impact). `importer::read_document` hashes the bytes it read, then
+8. **The PDF is read twice** (found 12-07, low impact). `importer::read_document` hashes the bytes it read, then
    `Host.pdfText` opens the path again, so a file changed in between is stored with a hash that does not match its
    text. Only a local file the person picked can do this. Passing the bytes already read would fix it, but they
    would cross the C bridge as JSON; weigh that first.
-8. **Raise three dependency floors in `engine/Cargo.toml`** (found 12-08, variant of the 12-08 fix, low impact).
+9. **Raise three dependency floors in `engine/Cargo.toml`** (found 12-08, variant of the 12-08 fix, low impact).
    `Cargo.lock` already holds patched versions, but the floors still allow vulnerable ones if the lock is ever
    regenerated or the engine is used as a library: `tokio = "1"` (RUSTSEC fixes need >= 1.54.1, lock has 1.54.1),
    `rand = "0.8"` (>= 0.8.6, lock 0.8.8), `zip = "9"` (>= 9.0.5, lock 9.5.0). Set each floor to the locked version;
    `cargo update` should then change nothing.
-9. **`gh auth token` is not killed when it times out** (found 12-09, low). `routine::gh_token` wraps
+10. **`gh auth token` is not killed when it times out** (found 12-09, low). `routine::gh_token` wraps
    `Command::output()` in a 10 s `timeout`, but tokio does not kill the child on drop unless `kill_on_drop(true)`
    is set, so a hung `gh` keeps running after the app gives up on it. One-line fix.
 
-10. **More reads that a failure turns into "nothing stored" and then saves over** (found 12-10 and 12-11, variants
+11. **More reads that a failure turns into "nothing stored" and then saves over** (found 12-10 and 12-11, variants
    of the 12-10 and 12-11 fixes, low likelihood: all need SQLite to fail a read). Use `Store::kv_try` for the kv ones
    (restoring a backup was fixed on 12-12: it now takes `settings` and `session` from the backup itself).
    `QueueState::save_caps`
@@ -115,6 +118,21 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-12 (second run): Every `Store::tx` is now all or nothing, and importing a lesson says when it could not
+  be saved. `tx` ignored each write's error and always ended with `COMMIT`; after `SQLITE_FULL` or an I/O error
+  SQLite can undo the whole transaction by itself, so the writes after it ran one by one outside any transaction.
+  Reproduced with the importer on a nearly full database: re-importing a changed lesson said "replaced" but left
+  the old lesson record with 21 topics of the new version mixed into its old ones, and importing a new lesson said
+  "added" while its lesson record was never saved, leaving an empty course and topics that belong to no lesson.
+  Now the first failed write inside a transaction is recorded in `Store`, every later write in it is skipped, and
+  it is rolled back (also when `BEGIN` or `COMMIT` itself fails, so the connection never stays inside a
+  transaction). The new `Store::try_tx` returns that error; `importer::apply` uses it for both the new and the
+  replaced lesson, creates the course inside the transaction, and reports "Could not be saved (…). Nothing was
+  changed" for that file. Writes outside a transaction behave as before. The other callers get the rollback but
+  do not report it yet (see "Next up"). New test `an_import_that_cannot_be_written_changes_nothing` (a
+  `max_page_count` stands in for a full disk) fails on the old code and passes; all 66 engine tests pass, clippy
+  shows the same 21 old warnings. No Swift changes, so nothing needs building on the Mac first beyond the usual.
 
 - 2026-12-12: Restoring a backup is all or nothing (`Store::restore`, "Replace all data" in `commands.rs`). It
   ignored every SQLite error and committed anyway, and after `SQLITE_FULL` SQLite can roll the transaction back by
