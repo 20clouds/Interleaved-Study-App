@@ -37,9 +37,9 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-11 **Branch state.** `main` now includes every fix up to 12-08 (`0746903`). `daily-review` has the 12-09
-  Keychain fix, the 12-10 database-read fix and the 12-11 in-flight batches fix on top of it, waiting for approval.
-  `main` had no new push on 12-10 or 12-11.
+- 2026-12-12 **Branch state.** `main` now includes every fix up to 12-08 (`0746903`). `daily-review` has the 12-09
+  Keychain fix, the 12-10 database-read fix, the 12-11 in-flight batches fix and the 12-12 restore fix on top of it,
+  waiting for approval. `main` had no new push on 12-10, 12-11 or 12-12.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
   lock the login keychain (`security lock-keychain`), relaunch, cancel the unlock prompt, then paste a new Gemini key:
@@ -49,49 +49,59 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10 and 12-11. The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11 and 12-12 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
   `plugins/post-patch-validation` is the closest and was used instead. `cargo clippy --all-targets` reports 19
-  warnings on 12-06, all older than 12-05; the 7 "compiling a regex in a loop" ones are false positives, because
+  warnings on 12-06 and 21 on 12-12, all older than 12-05; the 7 "compiling a regex in a loop" ones are false positives, because
   `rx!` compiles each pattern once.
 
 ## Next up
 
-1. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
+1. **Every other `Store::tx` commits whatever got written** (found 12-12, variant of the 12-12 fix, medium: needs a
+   full disk or an I/O error, but then it corrupts the library quietly). `tx` ignores each statement's error and
+   always ends with `COMMIT`, and after `SQLITE_FULL` SQLite may already have rolled the whole transaction back, so
+   the writes after it run one by one outside any transaction. Seen on 12-12 with `restore`: old and new topics
+   mixed, a lesson's text and the settings deleted. Most at risk, in order: `importer::apply` (`importer.rs`, a
+   lesson, its text and topics), `Core::replace_doc_topics`, `merge_topics`, `split_topic`, `delete_course`,
+   `delete_doc` (`core.rs`), the organize result write in `jobs::read` (`jobs.rs`), then the small ones in
+   `commands.rs` (`deleteTopics`, `deleteDeadlines`, `importDeadlines`) and `enqueue_organize`/`cancel_organize`.
+   Suggested shape: a `try_tx` that rolls back on `Err` (the 12-12 `try_put_value`/`try_put_text`/`kv_put`/
+   `try_index` already exist), moved over one caller per run, starting with `importer::apply`.
+2. **Dead code** (`engine/src/commands.rs`, end of file): `_settings_used()` exists only to stop a "never used"
    warning for `settings::ROUTINE_MODEL`, which `routine.rs` already uses. Delete it.
-2. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
+3. **Clippy warnings** (`cargo clippy --all-targets`): e.g. `bytes.len() >= d + 1` in `util.rs`,
    `sort_unstable_by` that should be `sort_unstable_by_key` in `commands.rs`, and a needless `format!` on the
    `/events` reply in `devbridge.rs`. Small, but fix them so new warnings stand out.
-3. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
+4. **Dev bridge event stream quits on a burst** (`engine/src/devbridge.rs`, debug builds only). `GET /events` loops
    on `while let Ok(msg) = rx.recv()`, so when more than 256 events queue up the receiver reports `Lagged` and the
    stream closes silently. Plan: skip ahead on `Lagged` and stop only on `Closed`.
-4. **One more per-window paragraph scan** (found 12-05, variant of the 12-05 fix, low impact).
+5. **One more per-window paragraph scan** (found 12-05, variant of the 12-05 fix, low impact).
    `organize::organize_prompt` builds each window's prompt with `o.paras.iter().filter(|p| p.id >= o.from && p.id <=
    o.to)`, so the cost is windows × paragraphs. Windows are few (thousands of words each), so this is far below the
    12-05 case, but `preprocess::para_span` now does it in two binary searches. One-line change; add no new helper.
-5. **PDF read can outgrow its size check** (found 12-06, low impact, Swift). `Host.pdfText` in `Engine.swift` checks
+6. **PDF read can outgrow its size check** (found 12-06, low impact, Swift). `Host.pdfText` in `Engine.swift` checks
    the file size, then reads it whole with `Data(contentsOf:)`, so a file that grows in between is read in full
    before the second size check. Only a local file the person picked can do this. Read through a `FileHandle`
    with `read(upToCount: maxBytes + 1)` instead. It cannot be built here, so keep the change small.
-6. **The PDF is read twice** (found 12-07, low impact). `importer::read_document` hashes the bytes it read, then
+7. **The PDF is read twice** (found 12-07, low impact). `importer::read_document` hashes the bytes it read, then
    `Host.pdfText` opens the path again, so a file changed in between is stored with a hash that does not match its
    text. Only a local file the person picked can do this. Passing the bytes already read would fix it, but they
    would cross the C bridge as JSON; weigh that first.
-7. **Raise three dependency floors in `engine/Cargo.toml`** (found 12-08, variant of the 12-08 fix, low impact).
+8. **Raise three dependency floors in `engine/Cargo.toml`** (found 12-08, variant of the 12-08 fix, low impact).
    `Cargo.lock` already holds patched versions, but the floors still allow vulnerable ones if the lock is ever
    regenerated or the engine is used as a library: `tokio = "1"` (RUSTSEC fixes need >= 1.54.1, lock has 1.54.1),
    `rand = "0.8"` (>= 0.8.6, lock 0.8.8), `zip = "9"` (>= 9.0.5, lock 9.5.0). Set each floor to the locked version;
    `cargo update` should then change nothing.
-8. **`gh auth token` is not killed when it times out** (found 12-09, low). `routine::gh_token` wraps
+9. **`gh auth token` is not killed when it times out** (found 12-09, low). `routine::gh_token` wraps
    `Command::output()` in a 10 s `timeout`, but tokio does not kill the child on drop unless `kill_on_drop(true)`
    is set, so a hung `gh` keeps running after the app gives up on it. One-line fix.
 
-9. **More reads that a failure turns into "nothing stored" and then saves over** (found 12-10 and 12-11, variants
-   of the 12-10 and 12-11 fixes, low likelihood: all need SQLite to fail a read). Use `Store::kv_try` for the kv ones:
-   restoring a backup (`commands.rs`, "Replace all data") reads the restored `settings` with
-   `kv_get(..).unwrap_or(json!({}))` and saves defaults over them (highest of these). `QueueState::save_caps`
+10. **More reads that a failure turns into "nothing stored" and then saves over** (found 12-10 and 12-11, variants
+   of the 12-10 and 12-11 fixes, low likelihood: all need SQLite to fail a read). Use `Store::kv_try` for the kv ones
+   (restoring a backup was fixed on 12-12: it now takes `settings` and `session` from the backup itself).
+   `QueueState::save_caps`
    (`queue.rs`) drops every other model's saved limits. `Core::add_daily` and `Core::set_day_goal` (`core.rs`)
    read today's `daily` row with `store.get(..).unwrap_or(empty)` and put it back, so a failed read resets the day's
    study minutes, topic count and goal (found 12-11; needs a `get_try` like `kv_try`). `Core::new` reads
@@ -105,6 +115,20 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-12: Restoring a backup is all or nothing (`Store::restore`, "Replace all data" in `commands.rs`). It
+  ignored every SQLite error and committed anyway, and after `SQLITE_FULL` SQLite can roll the transaction back by
+  itself, so the remaining deletes and inserts then ran one by one. A full disk is likely right there, because the
+  restore first writes a full safety copy of the library: a reproduction left old and restored topics mixed and
+  deleted the lesson's text and the settings, and the app still said the restore worked. Now `restore` returns the
+  first error and rolls back, the app says "Nothing was changed", and the queue is only stopped after a restore that
+  went through (new `Core::queue_abandon`, which does the in-memory part of `queue_cancel`; the deletes were
+  redundant, since the restore replaces the jobs table). Settings and session now come from the backup itself
+  instead of being read back, so a failed read can no longer save defaults over them (the top item of the old
+  "reads that a failure turns into nothing stored" entry). New test `a_restore_that_cannot_be_written_changes_nothing`
+  (a `max_page_count` stands in for a full disk) fails on the old code and passes; all 65 engine tests pass, clippy
+  shows the same 21 old warnings. Known limit: the search index is rebuilt with `Store::all`, which still reads
+  errors as "no topics"; that can only leave the index short, not lose data. No Swift changes.
 
 - 2026-12-11: The scheduled task's in-flight batches survive a launch where their saved list cannot be read
   (`routine::resume`). It read `routinePending` with `kv_get(..).unwrap_or_default()`, so a failed read (busy

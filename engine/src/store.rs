@@ -98,15 +98,18 @@ impl Store {
     }
 
     pub fn put_value(&self, c: &str, v: &Value) {
-        let Some(id) = v.get("id").and_then(|x| x.as_str()) else { return };
+        let _ = self.try_put_value(c, v);
+    }
+
+    /// A record without a string `id` is skipped, not an error.
+    fn try_put_value(&self, c: &str, v: &Value) -> rusqlite::Result<()> {
+        let Some(id) = v.get("id").and_then(|x| x.as_str()) else { return Ok(()) };
         let parent = parent_field(c).and_then(|f| v.get(f)).and_then(|x| x.as_str());
         let sql = format!(
             "INSERT INTO {} (id, parent, data) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET parent = excluded.parent, data = excluded.data",
             coll(c)
         );
-        if let Ok(mut st) = self.conn.prepare_cached(&sql) {
-            let _ = st.execute(params![id, parent, v.to_string()]);
-        }
+        self.conn.prepare_cached(&sql)?.execute(params![id, parent, v.to_string()]).map(drop)
     }
 
     pub fn del(&self, c: &str, id: &str) {
@@ -118,7 +121,11 @@ impl Store {
     }
 
     pub fn put_text(&self, id: &str, text: &str) {
-        let _ = self.conn.execute("INSERT INTO texts (id, text) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET text = excluded.text", params![id, text]);
+        let _ = self.try_put_text(id, text);
+    }
+
+    fn try_put_text(&self, id: &str, text: &str) -> rusqlite::Result<()> {
+        self.conn.execute("INSERT INTO texts (id, text) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET text = excluded.text", params![id, text]).map(drop)
     }
 
     pub fn del_text(&self, id: &str) {
@@ -139,11 +146,13 @@ impl Store {
 
     pub fn kv_set<T: Serialize>(&self, k: &str, v: &T) {
         match serde_json::to_string(v) {
-            Ok(s) if s != "null" => {
-                let _ = self.conn.execute("INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", params![k, s]);
-            }
+            Ok(s) if s != "null" => { let _ = self.kv_put(k, &s); }
             _ => self.kv_del(k),
         }
+    }
+
+    fn kv_put(&self, k: &str, json: &str) -> rusqlite::Result<()> {
+        self.conn.execute("INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", params![k, json]).map(drop)
     }
 
     pub fn kv_del(&self, k: &str) {
@@ -151,8 +160,12 @@ impl Store {
     }
 
     pub fn index(&self, id: &str, name: &str, body: &str) {
-        let _ = self.conn.execute("DELETE FROM fts WHERE id = ?1", params![id]);
-        let _ = self.conn.execute("INSERT INTO fts (id, name, body) VALUES (?1, ?2, ?3)", params![id, name, body]);
+        let _ = self.try_index(id, name, body);
+    }
+
+    fn try_index(&self, id: &str, name: &str, body: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM fts WHERE id = ?1", params![id])?;
+        self.conn.execute("INSERT INTO fts (id, name, body) VALUES (?1, ?2, ?3)", params![id, name, body]).map(drop)
     }
 
     pub fn unindex(&self, id: &str) {
@@ -201,29 +214,30 @@ impl Store {
         json!({ "app": "interleaved-study", "version": 1, "exportedAt": crate::util::now_ms(), "colls": colls, "texts": texts, "kv": kv })
     }
 
-    pub fn restore(&self, b: &Value) {
-        self.tx(|| {
-            for c in COLLS {
-                let _ = self.conn.execute_batch(&format!("DELETE FROM {c}"));
-                if let Some(list) = b.get("colls").and_then(|x| x.get(c)).and_then(|x| x.as_array()) {
-                    for o in list { self.put_value(c, o); }
-                }
-            }
-            let _ = self.conn.execute_batch("DELETE FROM texts; DELETE FROM fts;");
-            let keep = MACHINE_KV.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", ");
-            let _ = self.conn.execute_batch(&format!("DELETE FROM kv WHERE k NOT IN ({keep})"));
-            if let Some(m) = b.get("texts").and_then(|x| x.as_object()) {
-                for (id, t) in m { if let Some(s) = t.as_str() { self.put_text(id, s); } }
-            }
-            if let Some(m) = b.get("kv").and_then(|x| x.as_object()) {
-                for (k, v) in m.iter().filter(|(k, _)| !MACHINE_KV.contains(&k.as_str())) { self.kv_set(k, v); }
-            }
-            // The search index is rebuilt from the restored topics.
-            for t in self.all::<crate::types::Topic>("topics") {
-                let text = self.get_text(&format!("topic:{}", t.id)).unwrap_or_default();
-                self.index(&t.id, &t.name, &format!("{}\n{}\n{}\n{}", t.summary, t.terms.join(" "), t.unit, text));
-            }
-        })
+    /// Replace everything but this Mac's own state with a backup, all or nothing: when a write fails (a full disk, an
+    /// I/O error) the error is returned and the library is left exactly as it was. SQLite may undo a whole
+    /// transaction by itself after such an error, so carrying on would run the remaining writes one by one.
+    pub fn restore(&self, b: &Value) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for c in COLLS {
+            tx.execute_batch(&format!("DELETE FROM {c}"))?;
+            for o in b["colls"][c].as_array().into_iter().flatten() { self.try_put_value(c, o)?; }
+        }
+        tx.execute_batch("DELETE FROM texts; DELETE FROM fts;")?;
+        let keep = MACHINE_KV.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", ");
+        tx.execute_batch(&format!("DELETE FROM kv WHERE k NOT IN ({keep})"))?;
+        for (id, t) in b["texts"].as_object().into_iter().flatten() {
+            if let Some(s) = t.as_str() { self.try_put_text(id, s)?; }
+        }
+        for (k, v) in b["kv"].as_object().into_iter().flatten() {
+            if !MACHINE_KV.contains(&k.as_str()) && !v.is_null() { self.kv_put(k, &v.to_string())?; }
+        }
+        // The search index is rebuilt from the restored topics.
+        for t in self.all::<crate::types::Topic>("topics") {
+            let text = self.get_text(&format!("topic:{}", t.id)).unwrap_or_default();
+            self.try_index(&t.id, &t.name, &format!("{}\n{}\n{}\n{}", t.summary, t.terms.join(" "), t.unit, text))?;
+        }
+        tx.commit()
     }
 
     pub fn flush(&self) {
@@ -246,9 +260,38 @@ mod tests {
         assert!(dump["kv"].get("routinePending").is_none() && dump["kv"]["jobSeq"] == json!(1.0));
         // A crafted backup's batch list is ignored and this Mac's own is kept.
         let planted = json!({ "app": "interleaved-study", "colls": {}, "kv": { "routinePending": [{ "id": "../README.md#", "repo": "victim/project" }], "jobSeq": 2.0 } });
-        st.restore(&planted);
+        st.restore(&planted).unwrap();
         assert_eq!(st.kv_get::<Value>("routinePending"), Some(json!([{ "id": "3f2a9c1e7b4d" }])));
         assert_eq!(st.kv_get::<f64>("jobSeq"), Some(2.0));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restore_that_cannot_be_written_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("is-store-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Store::open(&dir.join("t.sqlite")).unwrap();
+        st.put_value("courses", &json!({ "id": "c1", "name": "Mine" }));
+        st.put_value("topics", &json!({ "id": "t1", "docId": "d1", "name": "My topic" }));
+        st.put_text("topic:t1", "my notes");
+        st.index("t1", "My topic", "my notes");
+        st.kv_set("settings", &json!({ "theme": "dark" }));
+        let topics: Vec<Value> = (0..50).map(|i| json!({ "id": format!("b{i}"), "docId": "d2", "name": "n", "summary": "x".repeat(200_000) })).collect();
+        let backup = json!({ "app": "interleaved-study", "colls": { "courses": [{ "id": "c2", "name": "Theirs" }], "topics": topics }, "texts": {}, "kv": {} });
+        let library = |st: &Store| (st.all::<Value>("courses"), st.all::<Value>("topics"), st.get_text("topic:t1"), st.kv_get::<Value>("settings"), st.search("topic", 5));
+        let before = library(&st);
+        // Stands in for a full disk: the database may grow by a fraction of the backup.
+        let pages: i64 = st.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        st.conn.execute_batch(&format!("PRAGMA max_page_count = {}", pages + 300)).unwrap();
+        assert!(st.restore(&backup).is_err());
+        assert!(st.conn.is_autocommit());
+        assert_eq!(library(&st), before);
+        // With room it goes through whole.
+        st.conn.execute_batch("PRAGMA max_page_count = 1073741823").unwrap();
+        st.restore(&backup).unwrap();
+        assert_eq!(st.all::<Value>("topics").len(), 50);
+        assert_eq!((st.get_text("topic:t1"), st.kv_get::<Value>("settings")), (None, None));
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -444,13 +444,17 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
                     return Ok(json!({ "ok": false, "error": format!("Nothing was changed: a safety copy of the current data could not be saved first ({e}).") }));
                 }
                 prune_restore_copies(&app.data_dir, KEEP_RESTORE_COPIES);
-                c.queue_cancel(|_| true);
-                // Where keys are sent is this machine's choice, never a backup's.
+                if let Err(e) = c.store.restore(&data) {
+                    return Ok(json!({ "ok": false, "error": format!("Nothing was changed: the backup could not be written into the library ({e}).") }));
+                }
+                // The lock is held throughout, so work begun before the restore has not touched it yet; it stops now.
+                c.queue_abandon();
+                // Where keys are sent is this machine's choice, never a backup's. Settings and session come from the
+                // backup itself, now that it is stored as is: a failed read back would save defaults over them.
                 let keep = json!({ "ai": { "baseUrls": c.settings_raw["ai"]["baseUrls"], "routine": c.settings_raw["ai"]["routine"] } });
-                c.store.restore(&data);
-                c.settings_raw = merge_settings(Some(&deep_merge(&c.store.kv_get::<Value>("settings").unwrap_or(json!({})), &keep)));
+                c.settings_raw = merge_settings(Some(&deep_merge(&data["kv"]["settings"], &keep)));
                 c.save_settings();
-                c.session = c.store.kv_get::<SessionState>("session").filter(|x| x.active);
+                c.session = serde_json::from_value::<SessionState>(data["kv"]["session"].clone()).ok().filter(|x| x.active);
                 c.queue_start();
                 c.emit_data();
                 c.save_session();

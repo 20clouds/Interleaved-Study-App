@@ -156,6 +156,15 @@ impl Core {
         out
     }
 
+    /// Stop everything the queue holds in memory once its jobs were replaced wholesale (a backup restore): the request
+    /// in flight stops at once and anything waiting for a result gets a "Cancelled" error.
+    pub fn queue_abandon(&mut self) {
+        for (_, w) in self.q.waiters.drain() { let _ = w.send(Err("Cancelled".into())); }
+        for r in &self.q.running { r.cancel.cancel(); }
+        self.q.paused_until = None;
+        if !self.q.user_paused { self.q.pause_reason = None; }
+    }
+
     pub fn queue_discard(&mut self, id: &str) {
         self.store.del("jobs", id);
         if let Some(w) = self.q.waiters.remove(id) { let _ = w.send(Err("Job discarded".into())); }
