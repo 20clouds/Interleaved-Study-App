@@ -67,6 +67,19 @@ pub fn read_file_capped(file: &std::path::Path, max: u64) -> Result<Vec<u8>, Str
     Ok(buf)
 }
 
+/// Write a whole file or nothing: the bytes go to a new file beside `path`, which is flushed to disk and only then
+/// renamed over it. Writing in place empties the old file first, so a full disk or a drive pulled out halfway would
+/// lose an earlier backup there and leave a cut-off one; now `path` keeps what it held and no partial file is left.
+pub fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let tmp = path.with_file_name(format!(".{}.{}.tmp", name.to_string_lossy(), uid()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let done = f.write_all(bytes).and_then(|()| f.sync_all()).and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() { let _ = std::fs::remove_file(&tmp); }
+    done
+}
+
 pub fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
     v.max(lo).min(hi)
 }
@@ -204,6 +217,24 @@ mod tests {
         assert_eq!(read_file_capped(&f, 1_048_576).unwrap_err(), "This file is larger than 1 MB.");
         assert_eq!(read_file_capped(&dir, 1_048_576).unwrap_err(), "This is not a regular file.");
         assert!(read_file_capped(&dir.join("missing.json"), 1_048_576).unwrap_err().starts_with("Could not read the file"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_whole_write_replaces_the_file_or_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("is-whole-{}", uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = || { let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); v.sort(); v };
+        let f = dir.join("backup.json");
+        std::fs::write(&f, "old").unwrap();
+        write_whole(&f, b"new").unwrap();
+        assert_eq!((std::fs::read_to_string(&f).unwrap(), names()), ("new".to_string(), vec!["backup.json".to_string()]));
+        // A write that fails partway leaves what was there and no partial file (renaming over a folder fails).
+        std::fs::create_dir(dir.join("taken")).unwrap();
+        std::fs::write(dir.join("taken/keep"), "kept").unwrap();
+        assert!(write_whole(&dir.join("taken"), b"new").is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("taken/keep")).unwrap(), "kept");
+        assert_eq!(names(), ["backup.json", "taken"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -416,7 +416,7 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
         "exportBackup" => {
             let Some(path) = pick(Pick::SaveBackup(format!("interleaved-study-backup-{}.json", today()))).await.into_iter().next() else { return DONE };
             let dump = { let c = app.lock(); c.store.flush(); c.store.dump() };
-            std::fs::write(&path, dump.to_string()).map_err(|e| format!("Could not write the backup: {e}"))?;
+            crate::util::write_whole(&path, dump.to_string().as_bytes()).map_err(|e| format!("Could not write the backup: {e}"))?;
             Ok(json!(path.to_string_lossy()))
         }
         "importBackup" => {
@@ -437,10 +437,10 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
             {
                 let mut c = app.lock();
                 // The current data is replaced only once its safety copy is on disk: a full disk or an unwritable
-                // folder would otherwise lose everything. A copy cut short is removed so it is never mistaken for one.
+                // folder would otherwise lose everything. A copy is written whole or not at all, so a cut-off one is
+                // never mistaken for one.
                 let copy = app.data_dir.join(format!("before-restore-{}.json", now_ms() as i64));
-                if let Err(e) = std::fs::write(&copy, c.store.dump().to_string()) {
-                    let _ = std::fs::remove_file(&copy);
+                if let Err(e) = crate::util::write_whole(&copy, c.store.dump().to_string().as_bytes()) {
                     return Ok(json!({ "ok": false, "error": format!("Nothing was changed: a safety copy of the current data could not be saved first ({e}).") }));
                 }
                 prune_restore_copies(&app.data_dir, KEEP_RESTORE_COPIES);

@@ -37,9 +37,10 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-12 **Branch state.** `main` now includes every fix up to the 12-12 restore fix (`017cb00`), so the latest
-  push to `main` was that merge (12-09 to 12-12, all from this review). `daily-review` has the second 12-12 fix
-  (transactions are all or nothing) on top of it, waiting for approval.
+- 2026-12-13 **Branch state.** `main` now includes every fix up to the 12-12 restore fix (`017cb00`), so the latest
+  push to `main` was that merge (12-09 to 12-12, all from this review). `daily-review` has two fixes on top of it,
+  waiting for approval: the second 12-12 fix (transactions are all or nothing) and the 12-13 fix (backups are written
+  whole or not at all). Neither changes Swift, so neither needs building on the Mac before merging.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
   lock the login keychain (`security lock-keychain`), relaunch, cancel the unlock prompt, then paste a new Gemini key:
@@ -49,12 +50,12 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11 and twice on 12-12 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12 and on 12-13 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
   `plugins/post-patch-validation` is the closest and was used instead. `cargo clippy --all-targets` reports 19
-  warnings on 12-06 and 21 on 12-12 (still 21 after the second 12-12 fix), all older than 12-05; the 7 "compiling a regex in a loop" ones are false positives, because
+  warnings on 12-06 and 21 on 12-12 (still 21 after the second 12-12 fix; `grep -c '^warning'` on `--quiet` output counts the same set as 19, unchanged by the 12-13 fix), all older than 12-05; the 7 "compiling a regex in a loop" ones are false positives, because
   `rx!` compiles each pattern once.
 
 ## Next up
@@ -111,6 +112,11 @@ How to use it:
    `queuePaused` with `unwrap_or(false)`, so a failed read starts a queue the person had paused (fail-open, found
    12-11, low). `Core::add_job` reads `jobSeq` and only loses strict ordering (lowest). Wider still: `Store::all`,
    `rows` and `has` also turn errors into "missing"; look at callers that write after such a read.
+12. **The Gemini model name goes into the URL path unchecked** (found 12-13, low). `provider.rs` builds
+   `{base}/v1beta/models/{model}:generateContent`, and `ai.model` comes from settings, which a restored backup
+   supplies. A name with `/`, `..`, `?` or `#` changes which endpoint on the same host gets the request and the key.
+   The host cannot change (the path starts after the checked base URL), so the key stays with the provider. Accept
+   only `[A-Za-z0-9._-]` (plus `models/` prefixes if used) in `merge_settings`, falling back to the default model.
 
 ## Not checked yet
 
@@ -118,6 +124,21 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-13: Exporting a backup, and the safety copy written before a restore, are written whole or not at all
+  (new `util::write_whole`, used by `exportBackup` and `importBackup` in `commands.rs`). Both used `std::fs::write`,
+  which empties the file before writing, so a full disk, a drive pulled out or a crash halfway lost the backup that
+  was already there (the save panel offers to replace the file, and the default name repeats within a day) and left
+  a cut-off one in its place. Reproduced on a 64 KB disk: a 10 KB backup was overwritten by a failing 200 KB export,
+  leaving 64 KB of the new one and none of the old. Now the bytes go to a hidden `.<name>.<uuid>.tmp` beside the
+  target, flushed with `sync_all`, then renamed over it; on any error the temp file is removed and the target is
+  untouched (the same reproduction keeps the 10 KB backup and leaves no other file). The safety copy no longer
+  needs its own clean-up. Known trade-offs: replacing a file needs room for both copies for a moment; a symlink at
+  the target is replaced by a file instead of written through; an existing file's permissions are not carried over;
+  a folder that allows writing the file but not creating one now fails (and says so). New test
+  `a_whole_write_replaces_the_file_or_changes_nothing`; all 67 engine tests pass, no new clippy warnings. No Swift
+  changes. Variant search: no other in-place write of lasting data in the engine or the app (the only other one is
+  the debug-only window snapshot writer in `Snapshots.swift`).
 
 - 2026-12-12 (second run): Every `Store::tx` is now all or nothing, and importing a lesson says when it could not
   be saved. `tx` ignored each write's error and always ended with `COMMIT`; after `SQLITE_FULL` or an I/O error
