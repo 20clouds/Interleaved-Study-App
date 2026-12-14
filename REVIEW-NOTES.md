@@ -37,10 +37,11 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-13 **Branch state.** `main` now includes every fix up to the 12-12 restore fix (`017cb00`), so the latest
-  push to `main` was that merge (12-09 to 12-12, all from this review). `daily-review` has two fixes on top of it,
-  waiting for approval: the second 12-12 fix (transactions are all or nothing) and the 12-13 fix (backups are written
-  whole or not at all). Neither changes Swift, so neither needs building on the Mac before merging.
+- 2026-12-14 **Branch state.** `main` now includes every fix up to the 12-12 restore fix (`017cb00`), so the latest
+  push to `main` was that merge (12-09 to 12-12, all from this review); nothing new reached `main` by 12-14.
+  `daily-review` has three fixes on top of it, waiting for approval: the second 12-12 fix (transactions are all or
+  nothing), the 12-13 fix (backups are written whole or not at all) and the 12-14 fix (a lesson the AI read but that
+  could not be saved is not read again). None changes Swift, so none needs building on the Mac before merging.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
   lock the login keychain (`security lock-keychain`), relaunch, cancel the unlock prompt, then paste a new Gemini key:
@@ -50,12 +51,12 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12 and on 12-13 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13 and 12-14 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
   `plugins/post-patch-validation` is the closest and was used instead. `cargo clippy --all-targets` reports 19
-  warnings on 12-06 and 21 on 12-12 (still 21 after the second 12-12 fix; `grep -c '^warning'` on `--quiet` output counts the same set as 19, unchanged by the 12-13 fix), all older than 12-05; the 7 "compiling a regex in a loop" ones are false positives, because
+  warnings on 12-06 and 21 on 12-12 (still 21 after the second 12-12 fix; `grep -c '^warning'` on `--quiet` output counts the same set as 19, unchanged by the 12-13 and 12-14 fixes), all older than 12-05; the 7 "compiling a regex in a loop" ones are false positives, because
   `rx!` compiles each pattern once.
 
 ## Next up
@@ -63,11 +64,12 @@ How to use it:
 1. **`tx` callers other than the importer do not say when they were rolled back** (found 12-12, follow-up to the
    second 12-12 fix, low: needs a full disk or an I/O error). Since that fix every `Store::tx` is all or nothing,
    so the library can no longer be left half written, but only `importer::apply` uses `try_tx` and tells the person.
-   The others report success for changes that were not kept: `jobs::read` (the AI's text for a scanned lesson; it
-   still queues organizing), `Core::merge_topics`, `split_topic`, `delete_course`, `delete_doc` (`core.rs`), the
+   The others report success for changes that were not kept (`jobs::read` was fixed on 12-14): `Core::merge_topics`, `split_topic`, `delete_course`, `delete_doc` (`core.rs`), the
    organize result write in `Core::finalize_doc` (`core.rs`, after `replace_doc_topics`), both branches of
    `enqueue_organize` (read and organize; they still say "queued") and `cancel_organize`, and in `commands.rs` `deleteTopics`, `deleteDeadlines` and `importDeadlines` (which
-   counts deadlines as added). Move them to `try_tx` one per run and return the error, starting with `jobs::read`.
+   counts deadlines as added). Move them to `try_tx` one per run and return the error, starting with
+   `enqueue_organize` (its read branch says "queued" when no read job was saved) and the organize result write in
+   `finalize_doc` (the AI's answer for the last window is lost but the job still succeeds).
 2. **Reads inside a transaction still read a failure as "nothing there"** (found 12-12, variant, low). Inside `tx`,
    `Store::by_parent`/`all` return an empty list when SQLite fails the read, so `replace_doc_topics` would delete no
    old topics and then add the new ones beside them, and the jobs/wins clean-ups would leave stale rows; all of it is
@@ -112,11 +114,6 @@ How to use it:
    `queuePaused` with `unwrap_or(false)`, so a failed read starts a queue the person had paused (fail-open, found
    12-11, low). `Core::add_job` reads `jobSeq` and only loses strict ordering (lowest). Wider still: `Store::all`,
    `rows` and `has` also turn errors into "missing"; look at callers that write after such a read.
-12. **The Gemini model name goes into the URL path unchecked** (found 12-13, low). `provider.rs` builds
-   `{base}/v1beta/models/{model}:generateContent`, and `ai.model` comes from settings, which a restored backup
-   supplies. A name with `/`, `..`, `?` or `#` changes which endpoint on the same host gets the request and the key.
-   The host cannot change (the path starts after the checked base URL), so the key stays with the provider. Accept
-   only `[A-Za-z0-9._-]` (plus `models/` prefixes if used) in `merge_settings`, falling back to the default model.
 
 ## Not checked yet
 
@@ -124,6 +121,21 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-14: A lesson the AI wrote out but that could not be saved is no longer read again and again
+  (`jobs::read`). The save ran in `Store::tx`, which since 12-12 rolls back whole on a full disk or an I/O error but
+  does not say so, and the job then called `enqueue_organize`. The lesson still said "needs reading", so that queued
+  a fresh read job: a loop of read jobs, each one a new AI request with the whole file attached whenever the cache
+  write failed too (likely on a full disk), spending the person's quota and hourly limit while the job reported
+  success. Now the save uses `try_tx`, and on failure the job fails with "The text the AI wrote out could not be
+  saved (…). Nothing was changed; retry once there is free disk space.", which the lesson shows; nothing else is
+  queued. New test `a_read_lesson_that_cannot_be_saved_is_not_read_again` runs the real job (the AI answer comes from
+  the cache) against a capped database: it fails on the old code (the job reports success) and passes. The tests
+  share a new test-only `Store::cap_growth` instead of three copies of the `max_page_count` pragma. All 68 engine
+  tests pass, no new clippy warnings, no Swift changes. Also checked: "Next up" item 12 (Gemini model name in the URL
+  path) was a false finding: `gemini` in `provider.rs` already percent-encodes the model with
+  `form_urlencoded::byte_serialize`, so `/`, `?` and `#` cannot change the path, and `..` cannot form a whole path
+  segment; it was removed.
 
 - 2026-12-13: Exporting a backup, and the safety copy written before a restore, are written whole or not at all
   (new `util::write_whole`, used by `exportBackup` and `importBackup` in `commands.rs`). Both used `std::fs::write`,

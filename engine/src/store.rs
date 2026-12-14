@@ -280,6 +280,13 @@ impl Store {
     pub fn flush(&self) {
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
     }
+
+    /// Tests: let the database grow by at most `pages` more pages (a stand-in for a full disk); `None` lifts it.
+    #[cfg(test)]
+    pub fn cap_growth(&self, pages: Option<i64>) {
+        let used: i64 = self.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        self.conn.execute_batch(&format!("PRAGMA max_page_count = {}", pages.map_or(1073741823, |p| used + p))).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -319,13 +326,12 @@ mod tests {
         let library = |st: &Store| (st.all::<Value>("courses"), st.all::<Value>("topics"), st.get_text("topic:t1"), st.kv_get::<Value>("settings"), st.search("topic", 5));
         let before = library(&st);
         // Stands in for a full disk: the database may grow by a fraction of the backup.
-        let pages: i64 = st.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
-        st.conn.execute_batch(&format!("PRAGMA max_page_count = {}", pages + 300)).unwrap();
+        st.cap_growth(Some(300));
         assert!(st.restore(&backup).is_err());
         assert!(st.conn.is_autocommit());
         assert_eq!(library(&st), before);
         // With room it goes through whole.
-        st.conn.execute_batch("PRAGMA max_page_count = 1073741823").unwrap();
+        st.cap_growth(None);
         st.restore(&backup).unwrap();
         assert_eq!(st.all::<Value>("topics").len(), 50);
         assert_eq!((st.get_text("topic:t1"), st.kv_get::<Value>("settings")), (None, None));
@@ -347,8 +353,7 @@ mod tests {
         let before = library(&c.store);
         // Each version has hundreds of topics, far more than the database may grow by (it stands in for a full disk).
         let big = (0..400).map(|i| format!("# Part {i}\n\n{}\n", "Mitochondria make energy for the cell. ".repeat(60))).collect::<String>();
-        let pages: i64 = c.store.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
-        c.store.conn.execute_batch(&format!("PRAGMA max_page_count = {}", pages + 40)).unwrap();
+        c.store.cap_growth(Some(40));
         std::fs::write(&lesson, &big).unwrap();
         let other = dir.join("CHM110 - Bonds.md");
         std::fs::write(&other, big.replace("Mitochondria", "Electrons")).unwrap();
@@ -361,7 +366,7 @@ mod tests {
         }
         // Writes after a failed one are saved as usual, and with room the same imports go through whole.
         c.store.kv_set("after", &1.0);
-        c.store.conn.execute_batch("PRAGMA max_page_count = 1073741823").unwrap();
+        c.store.cap_growth(None);
         assert_eq!((import(&lesson).replaced, import(&other).added), (1, 1));
         let saved = Store::open(&dir.join("t.sqlite")).unwrap();
         assert_eq!(saved.kv_get::<f64>("after"), Some(1.0));

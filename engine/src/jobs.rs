@@ -213,7 +213,8 @@ async fn read(app: &AppRef, job: &Job, cancel: &CancellationToken) -> Result<Val
     if !c.store.has("jobs", &job.id) { return Err(QErr::Cancelled) }
     let Some(mut cur) = c.store.get::<Doc>("docs", &doc_id) else { return Ok(Value::Null) };
     let stored = DocPrep { paras: prep.paras.clone(), outline: prep.outline.clone() };
-    c.store.tx(|| {
+    // Not saved means the lesson still needs reading, and organizing it would queue this same read again.
+    c.store.try_tx(|| {
         cur.hash = sha256(&prep.text);
         cur.words = prep.words;
         cur.para_count = prep.paras.len() as i64;
@@ -224,7 +225,7 @@ async fn read(app: &AppRef, job: &Job, cancel: &CancellationToken) -> Result<Val
         c.store.put("docs", &cur);
         c.save_doc_prep(&doc_id, &stored);
         c.replace_doc_topics(&doc_id, c.provisional_items(&cur, &stored));
-    });
+    }).map_err(|e| QErr::Fatal(format!("The text the AI wrote out could not be saved ({e}). Nothing was changed; retry once there is free disk space.")))?;
     c.enqueue_organize(&doc_id, false);
     c.emit_data();
     drop(c);
@@ -337,6 +338,38 @@ mod tests {
         assert_eq!(q.len(), 2);
         assert_eq!(q[0].answer, json!(1));
         assert!(validate_quiz(&json!({ "questions": [] })).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_read_lesson_that_cannot_be_saved_is_not_read_again() {
+        use crate::{core::{Core, Fx}, importer::{apply, read_all}, store::Store};
+        let dir = std::env::temp_dir().join(format!("is-jobs-read-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Board.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\n fake picture body").unwrap();
+        let c = Core::new(Store::open(&dir.join("t.sqlite")).unwrap(), Fx::default()).unwrap();
+        let paths = vec![file.to_string_lossy().to_string()];
+        assert_eq!(apply(&c, &paths, read_all(&paths), false, None).unwrap().added, 1);
+        let doc_id = c.store.all::<Doc>("docs").remove(0).id;
+        assert_eq!(c.enqueue_organize(&doc_id, false), 1);
+        let (job, doc) = (c.store.all::<Job>("jobs").remove(0), c.store.get::<Doc>("docs", &doc_id).unwrap());
+        assert_eq!((job.kind.as_str(), doc.needs_reading), ("read", Some(true)));
+        // The AI's answer is already cached, so no request is made; it has far more topics than the database may
+        // grow by (that stands in for a full disk).
+        let md = (0..400).map(|i| format!("# Part {i}\n\n{}\n", "Mitochondria make energy for the cell. ".repeat(60))).collect::<String>();
+        let ai = &c.settings.ai;
+        let key = cache_key("read", doc.file_hash.as_deref().unwrap(), &ai.model, ai.include_model_in_cache_key);
+        c.store.put_value("cache", &json!({ "id": key, "value": md, "at": now_ms() }));
+        c.store.cap_growth(Some(40));
+        let app = crate::queue::App::new(c, dir.clone());
+        let r = read(&app, &job, &CancellationToken::new()).await;
+        assert!(matches!(r, Err(QErr::Fatal(ref m)) if m.contains("Nothing was changed")));
+        let c = app.lock();
+        assert_eq!(to_value(&c.store.all::<Doc>("docs")), to_value(&[doc]));
+        assert_eq!(c.store.all::<Job>("jobs").iter().map(|j| &j.id).collect::<Vec<_>>(), vec![&job.id]);
+        assert!(c.store.all::<Value>("topics").is_empty());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
