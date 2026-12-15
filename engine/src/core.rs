@@ -520,8 +520,11 @@ impl Core {
         tokens + est_tokens(ORGANIZE_SYSTEM.chars().count() + prep.outline.chars().count() + 300)
     }
 
-    pub fn enqueue_organize(&self, doc_id: &str, fresh: bool) -> usize {
-        let Some(mut doc) = self.store.get::<Doc>("docs", doc_id) else { return 0 };
+    /// Queue the jobs that organize a lesson (or read it first) and return how many. `Err` means none could be
+    /// saved (a full disk or an I/O error): the lesson and its jobs are left exactly as they were.
+    pub fn enqueue_organize(&self, doc_id: &str, fresh: bool) -> Result<usize, String> {
+        let not_saved = |e: String| format!("Organizing could not be queued ({e}). Retry once there is free disk space.");
+        let Some(mut doc) = self.store.get::<Doc>("docs", doc_id) else { return Ok(0) };
         // No text the Mac could read: the AI reads the file first, then the lesson is organized as usual.
         if doc.needs_reading == Some(true) {
             if self.file_plan(&doc).is_none() {
@@ -530,9 +533,9 @@ impl Core {
                 doc.error = Some(files::plan_problem(ai, &self.caps(&ai.model), &doc).unwrap_or_else(|| format!(
                     "The Mac found no text in this file, and {} cannot read files. Switch to Gemini or the Claude scheduled task in Settings, then retry.", files::provider_name(ai))));
                 self.store.put("docs", &doc);
-                return 0;
+                return Ok(0);
             }
-            self.store.tx(|| {
+            self.store.try_tx(|| {
                 for j in self.store.by_parent::<Job>("jobs", doc_id) { if (j.kind == "organize" || j.kind == "read") && j.status != "running" { self.store.del("jobs", &j.id); } }
                 self.create_job(NewJob {
                     kind: "read", doc_id: Some(doc_id.into()), topic_id: None, label: format!("Read \"{}\"", doc.title),
@@ -544,18 +547,18 @@ impl Core {
                 doc.error = None;
                 doc.updated_at = self.now();
                 self.store.put("docs", &doc);
-            });
-            return 1;
+            }).map_err(not_saved)?;
+            return Ok(1);
         }
         let Some((prep, wins)) = self.windows_for(doc_id) else {
             doc.status = "error".into();
             doc.error = Some("No stored text for this lesson. Re-import the file.".into());
             self.store.put("docs", &doc);
-            return 0;
+            return Ok(0);
         };
         let n = wins.len();
         let with_file = self.file_plan(&doc).is_some();
-        self.store.tx(|| {
+        self.store.try_tx(|| {
             for j in self.store.by_parent::<Job>("jobs", doc_id) { if (j.kind == "organize" || j.kind == "read") && j.status != "running" { self.store.del("jobs", &j.id); } }
             for w in self.store.by_parent::<Value>("wins", doc_id) { if let Some(wid) = w["id"].as_str() { self.store.del("wins", wid); } }
             for w in &wins {
@@ -571,8 +574,8 @@ impl Core {
             doc.error = None;
             doc.updated_at = self.now();
             self.store.put("docs", &doc);
-        });
-        n
+        }).map_err(not_saved)?;
+        Ok(n)
     }
 
     pub fn estimate(&self, doc_ids: Option<&[String]>) -> Estimate {

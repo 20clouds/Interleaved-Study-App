@@ -37,11 +37,12 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-14 **Branch state.** `main` now includes every fix up to the 12-12 restore fix (`017cb00`), so the latest
+- 2026-12-15 **Branch state.** `main` now includes every fix up to the 12-12 restore fix (`017cb00`), so the latest
   push to `main` was that merge (12-09 to 12-12, all from this review); nothing new reached `main` by 12-14.
-  `daily-review` has three fixes on top of it, waiting for approval: the second 12-12 fix (transactions are all or
-  nothing), the 12-13 fix (backups are written whole or not at all) and the 12-14 fix (a lesson the AI read but that
-  could not be saved is not read again). None changes Swift, so none needs building on the Mac before merging.
+  `daily-review` has four fixes on top of it, waiting for approval: the second 12-12 fix (transactions are all or
+  nothing), the 12-13 fix (backups are written whole or not at all), the 12-14 fix (a lesson the AI read but that
+  could not be saved is not read again) and the 12-15 fix (queueing organizing says when it was not saved). None
+  changes Swift, so none needs building on the Mac before merging. Still true on 12-15: nothing new on `main`.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
   lock the login keychain (`security lock-keychain`), relaunch, cancel the unlock prompt, then paste a new Gemini key:
@@ -51,7 +52,7 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13 and 12-14 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14 and 12-15 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -63,13 +64,13 @@ How to use it:
 
 1. **`tx` callers other than the importer do not say when they were rolled back** (found 12-12, follow-up to the
    second 12-12 fix, low: needs a full disk or an I/O error). Since that fix every `Store::tx` is all or nothing,
-   so the library can no longer be left half written, but only `importer::apply` uses `try_tx` and tells the person.
-   The others report success for changes that were not kept (`jobs::read` was fixed on 12-14): `Core::merge_topics`, `split_topic`, `delete_course`, `delete_doc` (`core.rs`), the
-   organize result write in `Core::finalize_doc` (`core.rs`, after `replace_doc_topics`), both branches of
-   `enqueue_organize` (read and organize; they still say "queued") and `cancel_organize`, and in `commands.rs` `deleteTopics`, `deleteDeadlines` and `importDeadlines` (which
-   counts deadlines as added). Move them to `try_tx` one per run and return the error, starting with
-   `enqueue_organize` (its read branch says "queued" when no read job was saved) and the organize result write in
-   `finalize_doc` (the AI's answer for the last window is lost but the job still succeeds).
+   so the library can no longer be left half written. `importer::apply`, `jobs::read` (12-14) and
+   `Core::enqueue_organize` (12-15) now use `try_tx` and say so. The others still report success for changes that
+   were not kept: the organize result write in `Core::finalize_doc` (`core.rs`, after `replace_doc_topics`: the AI's
+   answer for the last window is lost but the job still succeeds; do this one next), `cancel_organize`,
+   `Core::merge_topics`, `split_topic`, `delete_course`, `delete_doc` (`core.rs`), and in `commands.rs`
+   `deleteTopics`, `deleteDeadlines` and `importDeadlines` (which counts deadlines as added). Move them to `try_tx`
+   one per run and return the error.
 2. **Reads inside a transaction still read a failure as "nothing there"** (found 12-12, variant, low). Inside `tx`,
    `Store::by_parent`/`all` return an empty list when SQLite fails the read, so `replace_doc_topics` would delete no
    old topics and then add the new ones beside them, and the jobs/wins clean-ups would leave stale rows; all of it is
@@ -121,6 +122,23 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-15: Queueing a lesson for organizing (`Core::enqueue_organize`) now says when it could not be saved.
+  Both branches (read first, or organize windows) ran in `Store::tx`, which since 12-12 rolls back whole on a full
+  disk or an I/O error but does not say so; the function still returned the job count, so "Re-organize" and "Start
+  Organizing" said it had started while no job was saved and the lesson stayed as it was. It now uses `try_tx` and
+  returns "Organizing could not be queued (…). Retry once there is free disk space."; `reorganize` and `retryDoc`
+  return that error, `startQueue` queues the other lessons and then returns the first error, and a read job whose
+  text was saved but whose organizing could not be queued fails with that message instead of reporting success.
+  Also fixed in the same path: `retryDoc` marked the lesson "queued" and cleared its error *after*
+  `enqueue_organize`, which overwrote the reason it had just set (for example "this provider cannot read files") and
+  left the lesson "queued" with no jobs, so it never moved again. It now sets that status only when it retries
+  failed jobs. New test `organizing_that_cannot_be_queued_says_so_and_changes_nothing` (`commands.rs`) runs the three
+  commands against a capped database: each must return the error and leave the lesson and jobs unchanged, and a
+  retry once there is room must queue the jobs. It fails when the old swallow-the-error `tx` is put back and passes with the fix; all 69 engine tests pass, clippy count unchanged (19). No Swift changes, so nothing needs building on the Mac first.
+  Testing note: on Linux the engine tests only link with
+  `RUSTFLAGS="-C link-arg=-Wl,--unresolved-symbols=ignore-all"`, because `security-framework` refers to macOS
+  Keychain symbols that tests never call.
 
 - 2026-12-14: A lesson the AI wrote out but that could not be saved is no longer read again and again
   (`jobs::read`). The save ran in `Store::tx`, which since 12-12 rolls back whole on a full disk or an I/O error but

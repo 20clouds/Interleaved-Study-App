@@ -226,7 +226,8 @@ async fn read(app: &AppRef, job: &Job, cancel: &CancellationToken) -> Result<Val
         c.save_doc_prep(&doc_id, &stored);
         c.replace_doc_topics(&doc_id, c.provisional_items(&cur, &stored));
     }).map_err(|e| QErr::Fatal(format!("The text the AI wrote out could not be saved ({e}). Nothing was changed; retry once there is free disk space.")))?;
-    c.enqueue_organize(&doc_id, false);
+    // The text is kept, but nothing would organize it: fail the job so the lesson says why.
+    c.enqueue_organize(&doc_id, false).map_err(QErr::Fatal)?;
     c.emit_data();
     drop(c);
     app.wake.notify_one();
@@ -351,7 +352,7 @@ mod tests {
         let paths = vec![file.to_string_lossy().to_string()];
         assert_eq!(apply(&c, &paths, read_all(&paths), false, None).unwrap().added, 1);
         let doc_id = c.store.all::<Doc>("docs").remove(0).id;
-        assert_eq!(c.enqueue_organize(&doc_id, false), 1);
+        assert_eq!(c.enqueue_organize(&doc_id, false), Ok(1));
         let (job, doc) = (c.store.all::<Job>("jobs").remove(0), c.store.get::<Doc>("docs", &doc_id).unwrap());
         assert_eq!((job.kind.as_str(), doc.needs_reading), ("read", Some(true)));
         // The AI's answer is already cached, so no request is made; it has far more topics than the database may

@@ -216,14 +216,18 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
             DONE
         }
         "historyCount" => Ok(json!(app.lock().history_count(&s(a, 0)))),
-        "reorganize" => { { let c = app.lock(); c.enqueue_organize(&s(a, 0), true); c.emit_data(); } app.kick(); DONE }
+        "reorganize" => { { let c = app.lock(); c.enqueue_organize(&s(a, 0), true)?; c.emit_data(); } app.kick(); DONE }
         "retryDoc" => {
             let id = s(a, 0);
             {
                 let c = app.lock();
                 let failed: Vec<Job> = c.store.by_parent::<Job>("jobs", &id).into_iter().filter(|j| j.status == "failed").collect();
-                if failed.is_empty() { c.enqueue_organize(&id, false); } else { for j in failed { c.queue_retry(&j.id); } }
-                if let Some(mut d) = c.store.get::<Doc>("docs", &id) { d.status = "queued".into(); d.error = None; c.store.put("docs", &d); }
+                // Queueing sets the lesson's status itself, including why it cannot be organized; only retried
+                // jobs need it set here.
+                if failed.is_empty() { c.enqueue_organize(&id, false)?; } else {
+                    for j in failed { c.queue_retry(&j.id); }
+                    if let Some(mut d) = c.store.get::<Doc>("docs", &id) { d.status = "queued".into(); d.error = None; c.store.put("docs", &d); }
+                }
                 c.emit_data();
             }
             app.kick();
@@ -249,17 +253,18 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
         "estimate" => { let ids = a.first().filter(|x| x.is_array()).map(|_| strs(a, 0)); val(app.lock().estimate(ids.as_deref())) }
         "startQueue" => {
             let ids = a.first().filter(|x| x.is_array()).map(|_| strs(a, 0));
+            let mut not_queued = None;
             {
                 let mut c = app.lock();
                 for d in c.store.all::<Doc>("docs") {
                     let wanted = match &ids { Some(l) => l.contains(&d.id), None => d.status == "awaiting" || d.status == "needs" };
-                    if wanted { c.enqueue_organize(&d.id, false); }
+                    if wanted { if let Err(e) = c.enqueue_organize(&d.id, false) { not_queued.get_or_insert(e); } }
                 }
                 if c.q.user_paused { c.queue_resume(); }
                 c.emit_data();
             }
             app.kick();
-            DONE
+            not_queued.map_or(DONE, Err)
         }
         "pauseQueue" => { app.lock().queue_pause(); app.kick(); DONE }
         "resumeQueue" => { app.lock().queue_resume(); app.kick(); DONE }
@@ -519,5 +524,36 @@ mod tests {
         assert_eq!(left, ["before-restore-.json", "before-restore-1.json", "before-restore-12x.json", "before-restore-2000.json",
                           "before-restore-3000.json", "before-restore-5.json.bak", "study.sqlite"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn organizing_that_cannot_be_queued_says_so_and_changes_nothing() {
+        use crate::{core::{Core, Fx}, importer::{apply, read_all}, store::Store, types::{Doc, Job}};
+        use serde_json::{json, to_value};
+        let dir = std::env::temp_dir().join(format!("is-enqueue-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Cells.md");
+        std::fs::write(&file, (0..400).map(|i| format!("# Part {i}\n\n{}\n", "Mitochondria make energy for the cell. ".repeat(60))).collect::<String>()).unwrap();
+        let c = Core::new(Store::open(&dir.join("t.sqlite")).unwrap(), Fx::default()).unwrap();
+        let paths = vec![file.to_string_lossy().to_string()];
+        assert_eq!(apply(&c, &paths, read_all(&paths), false, None).unwrap().added, 1);
+        let doc = c.store.all::<Doc>("docs").remove(0);
+        // The jobs need more room than the database may grow by (a stand-in for a full disk).
+        c.store.cap_growth(Some(0));
+        let app = crate::queue::App::new(c, dir.clone());
+        for method in ["reorganize", "retryDoc", "startQueue"] {
+            let r = super::dispatch(&app, method, vec![json!(doc.id)]).await;
+            assert!(matches!(r, Err(ref m) if m.contains("could not be queued")), "{method}: {r:?}");
+            let c = app.lock();
+            assert_eq!(to_value(c.store.all::<Doc>("docs")).unwrap(), to_value([&doc]).unwrap(), "{method}");
+            assert!(c.store.all::<Job>("jobs").is_empty(), "{method}");
+        }
+        app.lock().store.cap_growth(None);
+        super::dispatch(&app, "retryDoc", vec![json!(doc.id)]).await.unwrap();
+        let c = app.lock();
+        assert_eq!(c.store.get::<Doc>("docs", &doc.id).unwrap().status, "queued");
+        assert!(c.store.all::<Job>("jobs").len() > 1);
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
