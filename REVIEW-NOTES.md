@@ -37,12 +37,9 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-15 **Branch state.** `main` now includes every fix up to the 12-12 restore fix (`017cb00`), so the latest
-  push to `main` was that merge (12-09 to 12-12, all from this review); nothing new reached `main` by 12-14.
-  `daily-review` has four fixes on top of it, waiting for approval: the second 12-12 fix (transactions are all or
-  nothing), the 12-13 fix (backups are written whole or not at all), the 12-14 fix (a lesson the AI read but that
-  could not be saved is not read again) and the 12-15 fix (queueing organizing says when it was not saved). None
-  changes Swift, so none needs building on the Mac before merging. Still true on 12-15: nothing new on `main`.
+- 2026-12-15 **Branch state.** With the owner's approval, `main` was fast-forwarded to `daily-review` on 12-15, so
+  it now includes every fix up to and including the 12-15 queueing fix. Nothing is waiting for approval. None of
+  the merged fixes changes Swift beyond the earlier PDFKit notes below.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
   lock the login keychain (`security lock-keychain`), relaunch, cancel the unlock prompt, then paste a new Gemini key:
