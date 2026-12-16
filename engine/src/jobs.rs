@@ -145,13 +145,17 @@ async fn organize(app: &AppRef, job: &Job, cancel: &CancellationToken) -> Result
         |raw| normalize_window(raw, from, to, &prep.paras, &doc.title)).await?;
     let c = app.lock();
     if !c.store.has("jobs", &job.id) { return Err(QErr::Cancelled) }
-    c.store.put_value("wins", &json!({ "id": format!("{doc_id}:{win}"), "docId": doc_id, "idx": win, "result": result }));
-    let done = c.store.count_parent("wins", &doc_id) as i64;
-    if let Some(mut cur) = c.store.get::<Doc>("docs", &doc_id) {
-        cur.wins_done = done;
-        c.store.put("docs", &cur);
-    }
-    if done >= of { c.finalize_doc(&doc_id); }
+    // All or nothing: an answer that is not saved fails this window, so a retry asks again (from the cache), instead
+    // of the job succeeding while the lesson is never finished or is marked organized without its new topics.
+    c.store.try_tx(|| {
+        c.store.put_value("wins", &json!({ "id": format!("{doc_id}:{win}"), "docId": doc_id, "idx": win, "result": result }));
+        let done = c.store.count_parent("wins", &doc_id) as i64;
+        if let Some(mut cur) = c.store.get::<Doc>("docs", &doc_id) {
+            cur.wins_done = done;
+            c.store.put("docs", &cur);
+        }
+        if done >= of { c.finalize_doc(&doc_id); }
+    }).map_err(|e| QErr::Fatal(format!("The topics the AI found could not be saved ({e}). Nothing was changed; retry once there is free disk space.")))?;
     Ok(to_value(&result))
 }
 
@@ -369,6 +373,51 @@ mod tests {
         assert_eq!(to_value(&c.store.all::<Doc>("docs")), to_value(&[doc]));
         assert_eq!(c.store.all::<Job>("jobs").iter().map(|j| &j.id).collect::<Vec<_>>(), vec![&job.id]);
         assert!(c.store.all::<Value>("topics").is_empty());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn topics_that_cannot_be_saved_fail_the_window_and_change_nothing() {
+        use crate::{core::{Core, Fx}, importer::{apply, read_all}, organize::{WinResult, WinTopic}, store::Store};
+        let dir = std::env::temp_dir().join(format!("is-jobs-organize-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("BIO101 - Cells.md");
+        std::fs::write(&file, (0..400).map(|i| format!("# Part {i}\n\n{}\n", "Mitochondria make energy for the cell. ".repeat(60))).collect::<String>()).unwrap();
+        let c = Core::new(Store::open(&dir.join("t.sqlite")).unwrap(), Fx::default()).unwrap();
+        let paths = vec![file.to_string_lossy().to_string()];
+        assert_eq!(apply(&c, &paths, read_all(&paths), false, None).unwrap().added, 1);
+        let doc_id = c.store.all::<Doc>("docs").remove(0).id;
+        let n = c.enqueue_organize(&doc_id, false).unwrap();
+        let mut jobs = c.store.all::<Job>("jobs");
+        jobs.sort_by_key(|j| j.payload["win"].as_i64());
+        assert!(n > 1 && jobs.len() == n);
+        // Every window's answer is already cached (one topic a paragraph), so no request is made.
+        let (doc, prep) = (c.store.get::<Doc>("docs", &doc_id).unwrap(), c.doc_prep(&doc_id).unwrap());
+        for j in &jobs {
+            let (win, from, to) = (j.payload["win"].as_i64().unwrap(), j.payload["from"].as_i64().unwrap(), j.payload["to"].as_i64().unwrap());
+            let topics = (from..=to).map(|p| WinTopic { start: p, end: p, from: String::new(), name: format!("Energy {p}"), unit: String::new(),
+                summary: "How cells make energy.".into(), difficulty: 3.0, terms: vec![], prereqs: vec![], continues: false }).collect();
+            let key = c.organize_key(&doc, &prep, from, to, win == 0, false);
+            c.store.put_value("cache", &json!({ "id": key, "value": WinResult { title: None, topics }, "at": now_ms() }));
+        }
+        let app = crate::queue::App::new(c, dir.clone());
+        let (last, rest) = jobs.split_last().unwrap();
+        for j in rest { organize(&app, j, &CancellationToken::new()).await.unwrap(); }
+        let library = |c: &Core| (to_value(&c.store.all::<Doc>("docs")), c.store.all::<Value>("topics"), c.store.all::<Value>("wins"),c.store.search("energy", 5));
+        let before = library(&app.lock());
+        // The final topics need far more room than the database may grow by (that stands in for a full disk).
+        app.lock().store.cap_growth(Some(40));
+        let r = organize(&app, last, &CancellationToken::new()).await;
+        assert!(matches!(r, Err(QErr::Fatal(ref m)) if m.contains("Nothing was changed")), "{r:?}");
+        assert_eq!(library(&app.lock()), before);
+        // With room, the same window finishes the lesson.
+        app.lock().store.cap_growth(None);
+        organize(&app, last, &CancellationToken::new()).await.unwrap();
+        let c = app.lock();
+        assert_eq!(c.store.get::<Doc>("docs", &doc_id).unwrap().status, "organized");
+        assert!(c.store.all::<Value>("wins").is_empty());
+        assert!(c.store.by_parent::<Topic>("topics", &doc_id).iter().all(|t| !t.provisional));
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }

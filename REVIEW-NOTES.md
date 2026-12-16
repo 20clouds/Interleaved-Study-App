@@ -37,8 +37,8 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-15 **Branch state.** With the owner's approval, `main` was fast-forwarded to `daily-review` on 12-15, so
-  it now includes every fix up to and including the 12-15 queueing fix. Nothing is waiting for approval. None of
+- 2026-12-16 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-16
+  organize-save fix is on `main`. Nothing is waiting for approval or a Mac build. None of
   the merged fixes changes Swift beyond the earlier PDFKit notes below.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
@@ -49,7 +49,7 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14 and 12-15 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15 and 12-16 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -61,13 +61,17 @@ How to use it:
 
 1. **`tx` callers other than the importer do not say when they were rolled back** (found 12-12, follow-up to the
    second 12-12 fix, low: needs a full disk or an I/O error). Since that fix every `Store::tx` is all or nothing,
-   so the library can no longer be left half written. `importer::apply`, `jobs::read` (12-14) and
-   `Core::enqueue_organize` (12-15) now use `try_tx` and say so. The others still report success for changes that
-   were not kept: the organize result write in `Core::finalize_doc` (`core.rs`, after `replace_doc_topics`: the AI's
-   answer for the last window is lost but the job still succeeds; do this one next), `cancel_organize`,
-   `Core::merge_topics`, `split_topic`, `delete_course`, `delete_doc` (`core.rs`), and in `commands.rs`
-   `deleteTopics`, `deleteDeadlines` and `importDeadlines` (which counts deadlines as added). Move them to `try_tx`
-   one per run and return the error.
+   so the library can no longer be left half written. `importer::apply`, `jobs::read` (12-14),
+   `Core::enqueue_organize` (12-15) and `jobs::organize` (12-16) now use `try_tx` and say so. The others still
+   report success for changes that were not kept: `cancel_organize`, `Core::merge_topics`, `split_topic`,
+   `delete_course`, `delete_doc` (`core.rs`), and in `commands.rs` `deleteTopics`, `deleteDeadlines` and
+   `importDeadlines` (which counts deadlines as added). Move them to `try_tx` one per run and return the error.
+   Same bug in the other job handlers (found 12-16, variant analysis of the 12-16 fix): in `jobs.rs`, `dedupe`
+   throws away `merge_topics`' result with `let _ =`, and `enrich` (`save_topic`) and `quiz`
+   (`store.put("quizzes", ..)`) save the AI's answer outside a transaction, so a dropped write still ends the job
+   as done and the person sees no topic details or no quiz. Wrap each save in `try_tx` and fail the job with
+   `QErr::Fatal`, like `organize`. `Queue::fail_job` (`queue.rs`) also writes outside a transaction, but it is the
+   error path; leave it.
 2. **Reads inside a transaction still read a failure as "nothing there"** (found 12-12, variant, low). Inside `tx`,
    `Store::by_parent`/`all` return an empty list when SQLite fails the read, so `replace_doc_topics` would delete no
    old topics and then add the new ones beside them, and the jobs/wins clean-ups would leave stale rows; all of it is
@@ -119,6 +123,23 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-16: Topics the AI found that cannot be saved now fail that window instead of being lost
+  (`jobs::organize`). After each window's answer, the job saved it, counted the windows done and, on the last one,
+  ran `Core::finalize_doc`; every write there was outside a transaction or in `Store::tx`, which since 12-12 rolls
+  back whole on a full disk or an I/O error but does not say so. So the job always succeeded: a window answer that
+  was not saved left the lesson "organizing" for ever with no job left to finish it, and on the last window the
+  new topics could be rolled back while the next `tx` still deleted the window answers and marked the lesson
+  "organized" with its old provisional topics. Now the window save, the count and `finalize_doc` run in one
+  `try_tx`; on failure nothing is changed and the job fails with "The topics the AI found could not be saved (…).
+  Nothing was changed; retry once there is free disk space.", which the lesson shows, and Retry runs that window
+  again from the cache. New test `topics_that_cannot_be_saved_fail_the_window_and_change_nothing` (`jobs.rs`) runs
+  every window of a 400-heading lesson from cached answers, then the last one against a capped database: it fails
+  on the old code (the job reports success) and passes with the fix, and a retry with room finishes the lesson.
+  All 70 engine tests pass, clippy count unchanged (19), dependency audit clean. No Swift changes, so nothing needs
+  building on the Mac first. Testing note: the `--unresolved-symbols=ignore-all` link flag no longer gets the
+  tests to run (`undefined symbol: kSecClass` at load); link a throwaway C stub that defines the 26 CoreFoundation
+  and Security symbols instead (`nm -u` on the test binary lists them), kept outside the repository.
 
 - 2026-12-15: Queueing a lesson for organizing (`Core::enqueue_organize`) now says when it could not be saved.
   Both branches (read first, or organize windows) ran in `Store::tx`, which since 12-12 rolls back whole on a full
