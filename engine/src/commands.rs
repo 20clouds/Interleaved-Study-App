@@ -28,6 +28,10 @@ fn strs(a: &[Value], i: usize) -> Vec<String> {
 fn val<T: serde::Serialize>(v: T) -> Result<Value, String> { serde_json::to_value(v).map_err(|e| e.to_string()) }
 const DONE: Result<Value, String> = Ok(Value::Null);
 
+/// A deadline change the database did not keep (a full disk, an I/O error) must not look saved: the person would
+/// count on a due date the app does not have.
+fn unsaved_deadlines(e: String) -> String { format!("The deadlines could not be saved ({e}). Nothing was changed; retry once there is free disk space.") }
+
 fn key_flags(app: &AppRef) -> Value {
     let c = app.lock();
     Value::Object(SECRETS.iter().map(|p| (p.to_string(), json!(c.secret(p).is_some()))).collect())
@@ -361,7 +365,7 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
             let d: DeadlineInput = parse(a, 0, "deadline")?;
             if d.title.trim().is_empty() || d.date.is_empty() { return Err("A deadline needs a title and a date.".into()) }
             let c = app.lock();
-            c.add_deadline(&d);
+            c.store.try_tx(|| c.add_deadline(&d)).map_err(unsaved_deadlines)?;
             c.emit_data();
             DONE
         }
@@ -372,11 +376,16 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
             merged["id"] = json!(s(a, 0));
             let mut n: Deadline = serde_json::from_value(merged).map_err(|_| "Unexpected deadline.".to_string())?;
             n.key = deadline_key(&n.title, &n.date, c.course_name(n.course_id.as_deref()).as_deref());
-            c.store.put("deadlines", &n);
+            c.store.try_tx(|| c.store.put("deadlines", &n)).map_err(unsaved_deadlines)?;
             c.emit_data();
             DONE
         }
-        "deleteDeadlines" => { let c = app.lock(); c.store.tx(|| for id in strs(a, 0) { c.store.del("deadlines", &id) }); c.emit_data(); DONE }
+        "deleteDeadlines" => {
+            let c = app.lock();
+            c.store.try_tx(|| for id in strs(a, 0) { c.store.del("deadlines", &id) }).map_err(unsaved_deadlines)?;
+            c.emit_data();
+            DONE
+        }
         "openSheet" => {
             let Some(file) = pick(Pick::Sheet).await.into_iter().next() else { return DONE };
             let f2 = file.clone();
@@ -411,7 +420,7 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
             let items: Vec<DeadlineInput> = parse(a, 0, "deadlines")?;
             let c = app.lock();
             let (mut added, mut skipped) = (0, 0);
-            c.store.tx(|| for it in &items { if c.add_deadline(it) { added += 1 } else { skipped += 1 } });
+            c.store.try_tx(|| for it in &items { if c.add_deadline(it) { added += 1 } else { skipped += 1 } }).map_err(unsaved_deadlines)?;
             c.emit_data();
             Ok(json!({ "added": added, "skipped": skipped }))
         }
@@ -554,6 +563,33 @@ mod tests {
         assert_eq!(c.store.get::<Doc>("docs", &doc.id).unwrap().status, "queued");
         assert!(c.store.all::<Job>("jobs").len() > 1);
         drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deadlines_that_cannot_be_saved_say_so_and_change_nothing() {
+        use crate::{core::{Core, Fx}, store::Store, types::Deadline};
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("is-deadlines-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = crate::queue::App::new(Core::new(Store::open(&dir.join("t.sqlite")).unwrap(), Fx::default()).unwrap(), dir.clone());
+        let notes = "Bring the lab report. ".repeat(2000);
+        let items = json!((0..40).map(|i| json!({ "title": format!("Problem set {i}"), "date": "2027-01-15", "notes": notes })).collect::<Vec<_>>());
+        let one = json!({ "title": "Final exam", "date": "2027-01-20", "notes": notes });
+        super::dispatch(&app, "addDeadline", vec![json!({ "title": "Quiz", "date": "2027-01-10" })]).await.unwrap();
+        let kept = app.lock().store.all::<Deadline>("deadlines").remove(0);
+        // The deadlines need more room than the database may grow by (a stand-in for a full disk).
+        app.lock().store.cap_growth(Some(0));
+        for (method, args) in [("importDeadlines", vec![items.clone()]), ("addDeadline", vec![one.clone()]), ("updateDeadline", vec![json!(kept.id), json!({ "notes": notes })])] {
+            let r = super::dispatch(&app, method, args).await;
+            assert!(matches!(r, Err(ref m) if m.contains("could not be saved")), "{method}: {r:?}");
+            let all = app.lock().store.all::<Deadline>("deadlines");
+            assert_eq!((all.len(), all[0].notes.as_str()), (1, ""), "{method}");
+        }
+        app.lock().store.cap_growth(None);
+        assert_eq!(super::dispatch(&app, "importDeadlines", vec![items]).await.unwrap()["added"], 40);
+        super::dispatch(&app, "addDeadline", vec![one]).await.unwrap();
+        assert_eq!(app.lock().store.all::<Deadline>("deadlines").len(), 42);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

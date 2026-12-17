@@ -37,8 +37,8 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-16 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-16
-  organize-save fix is on `main`. Nothing is waiting for approval or a Mac build. None of
+- 2026-12-17 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-17
+  deadline-save fix is on `main`. Nothing is waiting for approval or a Mac build. None of
   the merged fixes changes Swift beyond the earlier PDFKit notes below.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
@@ -49,7 +49,7 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15 and 12-16 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16 and 12-17 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -64,8 +64,12 @@ How to use it:
    so the library can no longer be left half written. `importer::apply`, `jobs::read` (12-14),
    `Core::enqueue_organize` (12-15) and `jobs::organize` (12-16) now use `try_tx` and say so. The others still
    report success for changes that were not kept: `cancel_organize`, `Core::merge_topics`, `split_topic`,
-   `delete_course`, `delete_doc` (`core.rs`), and in `commands.rs` `deleteTopics`, `deleteDeadlines` and
-   `importDeadlines` (which counts deadlines as added). Move them to `try_tx` one per run and return the error.
+   `delete_course`, `delete_doc` (`core.rs`), and `deleteTopics` in `commands.rs`. Move them to `try_tx` one per
+   run and return the error. The deadline commands were done on 12-17. Variants found on 12-17: commands whose
+   single writes run outside any transaction, so a dropped write is never noticed: most worth doing is
+   `reviewTopic` (a review result, which drives the schedule) and the `session*` commands (study progress), then
+   `setSettings`/`setDayGoal`, `renameTopic`, `updateTopic`, `addTopic`, `createCourse`, `renameCourse` and
+   `renameDoc`. The same pattern fits: `try_tx` around the write, return the error.
    Same bug in the other job handlers (found 12-16, variant analysis of the 12-16 fix): in `jobs.rs`, `dedupe`
    throws away `merge_topics`' result with `let _ =`, and `enrich` (`save_topic`) and `quiz`
    (`store.put("quizzes", ..)`) save the AI's answer outside a transaction, so a dropped write still ends the job
@@ -123,6 +127,21 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-17: Saving deadlines now says when it did not work (`addDeadline`, `updateDeadline`, `deleteDeadlines`
+  and `importDeadlines` in `commands.rs`). On a full disk or an I/O error the write was dropped (`Store::tx` rolls
+  back whole since 12-12 but does not say so, and a single `put` outside a transaction ignores its error), yet
+  the app said "Deadline added" or closed the import sheet as if everything was saved; `importDeadlines` even
+  counted them as added. A student would then count on due dates the app does not have. Each now runs in
+  `try_tx` and returns "The deadlines could not be saved (…). Nothing was changed; retry once there is free disk
+  space."; the app already shows a command's error and keeps the sheet open, so no Swift change. New test
+  `deadlines_that_cannot_be_saved_say_so_and_change_nothing` runs import, add and edit against a capped database:
+  on the old code the import reports `added: 40` with nothing saved; with the fix each returns the error and the
+  stored deadline is unchanged, and the same calls succeed once there is room. All 71 engine tests pass, clippy
+  count unchanged (19), dependency audit clean. Not tested: a delete that fails (deleting needs no new pages, so
+  the cap cannot make it fail). Testing note: the CoreFoundation/Security stub now needs 28 symbols; building it
+  as a shared library and running the test binary with `LD_PRELOAD` (after linking with
+  `--unresolved-symbols=ignore-all`) works.
 
 - 2026-12-16: Topics the AI found that cannot be saved now fail that window instead of being lost
   (`jobs::organize`). After each window's answer, the job saved it, counted the windows done and, on the last one,
