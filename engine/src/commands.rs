@@ -202,7 +202,10 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
         "reviewTopic" => {
             let rating: Option<Rating> = serde_json::from_value(obj(a, 1)).unwrap_or(None);
             let c = app.lock();
-            c.review(&s(a, 0), &ReviewInput { rating, quiz: f(a, 2), minutes: f(a, 3).unwrap_or(0.0), note: opt_s(a, 4), at: now_ms() }, true);
+            // The review and the day's count land together or not at all, and a review the database did not keep says so:
+            // the topic's next due date comes from it, so a lost one would quietly bring the topic back as if never studied.
+            c.store.try_tx(|| c.review(&s(a, 0), &ReviewInput { rating, quiz: f(a, 2), minutes: f(a, 3).unwrap_or(0.0), note: opt_s(a, 4), at: now_ms() }, true))
+                .map_err(|e| format!("The review could not be saved ({e}). Nothing was changed; retry once there is free disk space."))?;
             c.emit_data();
             DONE
         }
@@ -590,6 +593,28 @@ mod tests {
         assert_eq!(super::dispatch(&app, "importDeadlines", vec![items]).await.unwrap()["added"], 40);
         super::dispatch(&app, "addDeadline", vec![one]).await.unwrap();
         assert_eq!(app.lock().store.all::<Deadline>("deadlines").len(), 42);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_review_that_cannot_be_saved_says_so_and_changes_nothing() {
+        use crate::{core::{Core, Fx}, store::Store, types::{Daily, Topic}};
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("is-review-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = crate::queue::App::new(Core::new(Store::open(&dir.join("t.sqlite")).unwrap(), Fx::default()).unwrap(), dir.clone());
+        let id = super::dispatch(&app, "addTopic", vec![json!({ "courseName": "Biology", "name": "Mitosis", "text": "Cells divide." })]).await.unwrap();
+        let note = "Mixed up prophase and metaphase again. ".repeat(2000);
+        let review = vec![id.clone(), json!("okay"), json!(null), json!(10), json!(note)];
+        let state = |app: &crate::queue::App| { let c = app.lock(); (c.store.get::<Topic>("topics", id.as_str().unwrap()).unwrap().reviews.len(), c.store.all::<Daily>("daily").len()) };
+        // The review needs more room than the database may grow by (a stand-in for a full disk).
+        app.lock().store.cap_growth(Some(0));
+        let r = super::dispatch(&app, "reviewTopic", review.clone()).await;
+        assert!(matches!(r, Err(ref m) if m.contains("could not be saved")), "{r:?}");
+        assert_eq!(state(&app), (0, 0));
+        app.lock().store.cap_growth(None);
+        super::dispatch(&app, "reviewTopic", review).await.unwrap();
+        assert_eq!(state(&app), (1, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
