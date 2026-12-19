@@ -347,13 +347,13 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
         "sessionPause" => { app.lock().session_pause(); DONE }
         "sessionResume" => { app.lock().session_resume(); DONE }
         "sessionExtend" => { app.lock().session_extend(f(a, 0).unwrap_or(0.0)); DONE }
-        "sessionSkip" => { let mut c = app.lock(); c.session_skip(); c.emit_data(); DONE }
+        "sessionSkip" => { let mut c = app.lock(); c.session_skip()?; c.emit_data(); DONE }
         "sessionEndEarly" => { app.lock().session_end_early(); DONE }
         "sessionRate" => {
             let r = obj(a, 0);
             let rating: Option<Rating> = serde_json::from_value(r["rating"].clone()).unwrap_or(None);
             let mut c = app.lock();
-            c.session_rate(rating, r["quiz"].as_f64(), r["note"].as_str().map(|x| x.to_string()));
+            c.session_rate(rating, r["quiz"].as_f64(), r["note"].as_str().map(|x| x.to_string()))?;
             c.emit_data();
             DONE
         }
@@ -361,7 +361,7 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
         "sessionSkipBreak" => { app.lock().session_skip_break(); DONE }
         "sessionSkipSuggestion" => { app.lock().session_skip_suggestion(); DONE }
         "sessionEnd" => { let mut c = app.lock(); c.session_end(); c.emit_data(); DONE }
-        "sessionSandbox" => { let mut c = app.lock(); c.session_sandbox(b(a, 0)); c.emit_data(); DONE }
+        "sessionSandbox" => { let mut c = app.lock(); c.session_sandbox(b(a, 0))?; c.emit_data(); DONE }
 
         // ---------- deadlines ----------
         "addDeadline" => {

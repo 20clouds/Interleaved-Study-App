@@ -243,14 +243,15 @@ impl Core {
     }
 
     /// Skip the current topic: records time spent only. During a break it skips the break.
-    pub fn session_skip(&mut self) {
-        let Some(s) = &self.session else { return };
+    pub fn session_skip(&mut self) -> Result<(), String> {
+        let Some(s) = &self.session else { return Ok(()) };
         match s.phase.as_str() {
             "break" => self.complete_break(),
             "next" => { if let Some(p) = s.proposal.clone() { self.session_accept(Some(p.topic_id)) } }
-            "work" | "rate" => self.session_rate(None, None, None),
+            "work" | "rate" => return self.session_rate(None, None, None),
             _ => {}
         }
+        Ok(())
     }
 
     /// Pass on the suggested next topic and propose the next-ranked one instead.
@@ -273,24 +274,25 @@ impl Core {
         if self.session.as_ref().is_some_and(|s| s.phase == "break") { self.complete_break() }
     }
 
-    pub fn session_rate(&mut self, rating: Option<Rating>, quiz: Option<f64>, note: Option<String>) {
+    /// Record the current topic's rating (or, with none, its time) and move on. A review the database did not keep
+    /// leaves the session where it was and says so, so the rating can be saved again instead of being lost.
+    pub fn session_rate(&mut self, rating: Option<Rating>, quiz: Option<f64>, note: Option<String>) -> Result<(), String> {
         let elapsed = self.elapsed_ms();
         let at = self.now();
-        let Some(s) = self.session.as_mut() else { return };
-        let Some(topic_id) = s.topic_id.clone() else { return };
-        if s.phase != "rate" && s.phase != "work" { return }
-        if s.phase == "work" { s.work_ms += elapsed; }
-        let minutes = round1(s.work_ms / 60000.0);
+        let Some(s) = self.session.as_ref() else { return Ok(()) };
+        let Some(topic_id) = s.topic_id.clone() else { return Ok(()) };
+        if s.phase != "rate" && s.phase != "work" { return Ok(()) }
+        let minutes = round1((s.work_ms + if s.phase == "work" { elapsed } else { 0.0 }) / 60000.0);
         let sandbox = s.sandbox;
         let t = self.store.get::<Topic>("topics", &topic_id);
-        if let Some(t) = &t {
-            if sandbox {
-                self.session.as_mut().expect("session").sandbox_reviews.push(PendingReview { topic_id: t.id.clone(), rating, quiz, minutes, note: note.clone(), at });
-            } else {
-                self.review(&t.id, &ReviewInput { rating, quiz, minutes, note: note.clone(), at }, true);
-            }
+        if let (Some(t), false) = (&t, sandbox) {
+            self.store.try_tx(|| self.review(&t.id, &ReviewInput { rating, quiz, minutes, note: note.clone(), at }, true))
+                .map_err(|e| format!("The rating could not be saved ({e}). Nothing was changed; retry once there is free disk space."))?;
         }
         let s = self.session.as_mut().expect("session");
+        if let (Some(t), true) = (&t, sandbox) {
+            s.sandbox_reviews.push(PendingReview { topic_id: t.id.clone(), rating, quiz, minutes, note, at });
+        }
         if let Some(cur) = s.blocks.iter_mut().find(|b| b.state == "current") {
             cur.state = if rating.is_some() { "rated" } else { "skipped" }.into();
             cur.rating = rating;
@@ -308,11 +310,12 @@ impl Core {
         if s.mode == "pomodoro" {
             if s.block_index + 1 < s.block_plan.len() { s.cycles += 1; } // skipped mid-topic: count the partial block
             self.start_break();
-            return;
+            return Ok(());
         }
         s.phase = "next".into();
         s.end_at = 0.0;
         self.save_session();
+        Ok(())
     }
 
     pub fn session_accept(&mut self, topic_id: Option<String>) {
@@ -356,10 +359,17 @@ impl Core {
         self.save_session();
     }
 
-    pub fn session_sandbox(&mut self, save: bool) {
-        let Some(s) = self.session.take() else { return };
-        if save { for r in &s.sandbox_reviews { self.review(&r.topic_id, &review_of(r), true); } }
+    /// Save the sandbox's reviews to the schedule, all of them or none, or discard them. The session, and with it the
+    /// reviews, is only dropped once they are saved, so a save that fails can be tried again.
+    pub fn session_sandbox(&mut self, save: bool) -> Result<(), String> {
+        let Some(s) = &self.session else { return Ok(()) };
+        if save {
+            self.store.try_tx(|| for r in &s.sandbox_reviews { self.review(&r.topic_id, &review_of(r), true) })
+                .map_err(|e| format!("The sandbox could not be saved ({e}). Nothing was changed; retry once there is free disk space."))?;
+        }
+        self.session = None;
         self.save_session();
+        Ok(())
     }
 }
 
@@ -387,7 +397,7 @@ mod tests {
         let first = s.topic_id.clone().unwrap();
         c.session_end_early();
         assert_eq!(c.session.as_ref().unwrap().phase, "rate");
-        c.session_rate(Some(Rating::Okay), None, None);
+        c.session_rate(Some(Rating::Okay), None, None).unwrap();
         let s = c.session.clone().unwrap();
         assert_eq!(s.phase, "next");
         assert!(s.proposal.as_ref().is_some_and(|p| p.topic_id != first));
@@ -403,12 +413,49 @@ mod tests {
         let mut c = core_with_topics(2);
         let ids: Vec<String> = c.store.all::<Topic>("topics").into_iter().map(|t| t.id).collect();
         c.session_start("timed", Pool::Sandbox { ids: ids.clone() }, "Try".into(), None).unwrap();
-        c.session_rate(Some(Rating::Solid), None, None);
+        c.session_rate(Some(Rating::Solid), None, None).unwrap();
         assert!(c.store.all::<Topic>("topics").iter().all(|t| t.reviews.is_empty()));
         c.session_end();
         assert_eq!(c.session.as_ref().unwrap().phase, "done");
-        c.session_sandbox(true);
+        c.session_sandbox(true).unwrap();
         assert_eq!(c.store.all::<Topic>("topics").iter().filter(|t| !t.reviews.is_empty()).count(), 1);
+    }
+
+    #[test]
+    fn ratings_that_cannot_be_saved_say_so_and_are_kept() {
+        let reviewed = |c: &Core| c.store.all::<Topic>("topics").iter().map(|t| t.reviews.len()).sum::<usize>();
+        let note = || Some("Mixed up prophase and metaphase again. ".repeat(2000));
+        // A rating the database cannot take (a stand-in for a full disk) leaves the session on that topic, unrated.
+        let mut c = core_with_topics(3);
+        c.session_start("timed", Pool::Global, "All".into(), None).unwrap();
+        c.session_end_early();
+        let before = c.session.clone().unwrap();
+        c.store.cap_growth(Some(0));
+        let r = c.session_rate(Some(Rating::Okay), None, note());
+        assert!(matches!(r, Err(ref m) if m.contains("could not be saved")), "{r:?}");
+        assert_eq!((c.session.as_ref().unwrap().phase.as_str(), c.session.as_ref().unwrap().topic_id.clone()), ("rate", before.topic_id));
+        assert_eq!(reviewed(&c), 0);
+        c.store.cap_growth(None);
+        c.session_rate(Some(Rating::Okay), None, note()).unwrap();
+        assert_eq!((c.session.as_ref().unwrap().phase.as_str(), reviewed(&c)), ("next", 1));
+
+        // A sandbox whose reviews cannot all be saved keeps every one of them for another try.
+        let mut c = core_with_topics(2);
+        let ids: Vec<String> = c.store.all::<Topic>("topics").into_iter().map(|t| t.id).collect();
+        c.session_start("timed", Pool::Sandbox { ids: ids.clone() }, "Try".into(), Some(ids[0].clone())).unwrap();
+        c.session_rate(Some(Rating::Solid), None, note()).unwrap();
+        c.session_accept(Some(ids[1].clone()));
+        c.session_rate(Some(Rating::Shaky), None, note()).unwrap();
+        c.session_end();
+        c.store.cap_growth(Some(0));
+        let r = c.session_sandbox(true);
+        assert!(matches!(r, Err(ref m) if m.contains("could not be saved")), "{r:?}");
+        assert_eq!(c.session.as_ref().map(|s| s.sandbox_reviews.len()), Some(2));
+        assert_eq!(reviewed(&c), 0);
+        c.store.cap_growth(None);
+        c.session_sandbox(true).unwrap();
+        assert!(c.session.is_none());
+        assert_eq!(reviewed(&c), 2);
     }
 
     #[test]

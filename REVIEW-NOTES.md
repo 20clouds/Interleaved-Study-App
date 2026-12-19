@@ -37,8 +37,8 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-18 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-18
-  review-save fix is on `main`. Nothing is waiting for approval or a Mac build. None of
+- 2026-12-19 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-19
+  session-rating fix is on `main`. Nothing is waiting for approval or a Mac build. None of
   the merged fixes changes Swift beyond the earlier PDFKit notes below.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
@@ -49,7 +49,7 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17 and 12-18 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17, 12-18 and 12-19 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -65,13 +65,13 @@ How to use it:
    `Core::enqueue_organize` (12-15) and `jobs::organize` (12-16) now use `try_tx` and say so. The others still
    report success for changes that were not kept: `cancel_organize`, `Core::merge_topics`, `split_topic`,
    `delete_course`, `delete_doc` (`core.rs`), and `deleteTopics` in `commands.rs`. Move them to `try_tx` one per
-   run and return the error. The deadline commands were done on 12-17 and `reviewTopic` on 12-18. Variants found
-   on 12-17: commands whose single writes run outside any transaction, so a dropped write is never noticed: most
-   worth doing now is the session paths that call `Core::review` (found 12-18, same bug as `reviewTopic`):
-   `session_rate` (`session.rs`, behind `sessionRate`), the skip/end paths that record unrated work time
-   (`sessionSkip`, `sessionEnd`, `sessionEndEarly`) and the sandbox save in `session_end`, which writes every
-   pending review in a loop with no transaction, so it can keep some and lose others. Then `override` (a manual
-   due date or score, `Core::override_topic`), then
+   run and return the error. The deadline commands were done on 12-17, `reviewTopic` on 12-18, and the session's
+   ratings (`sessionRate`, `sessionSkip`, the sandbox save) on 12-19. Variants found on 12-17: commands whose single
+   writes run outside any transaction, so a dropped write is never noticed: most worth doing now is `session_end`
+   (`sessionEnd`), which records the current topic's unrated work time with `Core::review` outside a transaction
+   and ends the session anyway (found 12-19; only time, no rating, is lost, so low). Also `save_session` writes the
+   session itself with a lone `kv_set` (lowest: a dropped write only loses the session's place after a relaunch).
+   Then `override` (a manual due date or score, `Core::override_topic`), then
    `setSettings`/`setDayGoal`, `renameTopic`, `updateTopic`, `addTopic`, `createCourse`, `renameCourse` and
    `renameDoc`. The same pattern fits: `try_tx` around the write, return the error.
    Same bug in the other job handlers (found 12-16, variant analysis of the 12-16 fix): in `jobs.rs`, `dedupe`
@@ -131,6 +131,22 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-19: A session rating that cannot be saved now says so and is kept (`session_rate` and `session_sandbox`
+  in `session.rs`, behind `sessionRate`, `sessionSkip` and `sessionSandbox`). Rating a topic during a session wrote
+  the topic and the day's count with `Core::review` outside any transaction and then moved the session on, so on a
+  full disk or an I/O error the rating was dropped while the session showed the next topic: the topic came back as
+  if never studied. Worse, "Save to Schedule" at the end of a sandbox session took the session first and wrote each
+  pending review in a loop with no transaction, so it could keep some and lose others, and every review that was
+  not kept was gone for good because the session holding them had already been dropped. Now `session_rate` works
+  out the minutes without touching the session, saves the review in `try_tx` and only then moves on; on failure
+  it returns "The rating could not be saved (…). Nothing was changed; retry once there is free disk space." and the
+  session stays on that topic. The sandbox save runs every review in one `try_tx` and drops the session only once
+  they are all kept, otherwise "The sandbox could not be saved (…)" and the session, with its reviews, stays for
+  another try. The app already shows a command's error as a toast and follows the engine's session state, so no
+  Swift change. New test `ratings_that_cannot_be_saved_say_so_and_are_kept` fails on the old behaviour (the
+  rating reports success) and passes with the fix; all 73 engine tests pass, clippy count unchanged (19),
+  dependency audit clean (the only hit is RUSTSEC-2025-0007 for `ring`, informational and withdrawn).
 
 - 2026-12-18: A review that cannot be saved now says so (`reviewTopic` in `commands.rs`). `Core::review` wrote
   the topic (its new due date and review history) and then the day's study count as two separate writes outside
