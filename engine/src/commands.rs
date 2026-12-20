@@ -360,7 +360,7 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
         "sessionAccept" => { app.lock().session_accept(opt_s(a, 0)); DONE }
         "sessionSkipBreak" => { app.lock().session_skip_break(); DONE }
         "sessionSkipSuggestion" => { app.lock().session_skip_suggestion(); DONE }
-        "sessionEnd" => { let mut c = app.lock(); c.session_end(); c.emit_data(); DONE }
+        "sessionEnd" => { let mut c = app.lock(); c.session_end()?; c.emit_data(); DONE }
         "sessionSandbox" => { let mut c = app.lock(); c.session_sandbox(b(a, 0))?; c.emit_data(); DONE }
 
         // ---------- deadlines ----------

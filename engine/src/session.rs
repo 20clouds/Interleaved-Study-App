@@ -329,34 +329,38 @@ impl Core {
         self.begin_topic(&id);
     }
 
-    /// End the session. Running work time is recorded (time only). Sandbox sessions wait for save/discard.
-    pub fn session_end(&mut self) {
+    /// End the session. Running work time is recorded (time only). Sandbox sessions wait for save/discard. Time the
+    /// database did not keep leaves the session running and says so, so ending it again saves the time instead of
+    /// losing it.
+    pub fn session_end(&mut self) -> Result<(), String> {
         let elapsed = self.elapsed_ms();
         let now = self.now();
-        let Some(s) = self.session.as_mut() else { return };
-        if s.phase == "work" || s.phase == "rate" {
-            if s.phase == "work" { s.work_ms += elapsed; }
-            if let (true, Some(tid)) = (s.work_ms > 30000.0, s.topic_id.clone()) {
-                let minutes = round1(s.work_ms / 60000.0);
-                if let Some(cur) = s.blocks.iter_mut().find(|b| b.state == "current") { cur.state = "skipped".into(); cur.minutes = minutes; }
-                if s.sandbox {
-                    s.sandbox_reviews.push(PendingReview { topic_id: tid, rating: None, quiz: None, minutes, note: None, at: now });
-                } else {
-                    self.review(&tid, &ReviewInput { rating: None, quiz: None, minutes, note: None, at: now }, true);
-                }
-            }
+        let Some(s) = self.session.as_ref() else { return Ok(()) };
+        let work_ms = s.work_ms + if s.phase == "work" { elapsed } else { 0.0 };
+        let unrated = match (&s.topic_id, s.phase == "work" || s.phase == "rate") {
+            (Some(tid), true) if work_ms > 30000.0 => Some((tid.clone(), round1(work_ms / 60000.0))),
+            _ => None,
+        };
+        if let (Some((tid, minutes)), false) = (&unrated, s.sandbox) {
+            self.store.try_tx(|| self.review(tid, &ReviewInput { rating: None, quiz: None, minutes: *minutes, note: None, at: now }, true))
+                .map_err(|e| format!("The time on this topic could not be saved ({e}). The session was not ended; retry once there is free disk space."))?;
         }
         let s = self.session.as_mut().expect("session");
+        if let Some((tid, minutes)) = unrated {
+            if let Some(cur) = s.blocks.iter_mut().find(|b| b.state == "current") { cur.state = "skipped".into(); cur.minutes = minutes; }
+            if s.sandbox { s.sandbox_reviews.push(PendingReview { topic_id: tid, rating: None, quiz: None, minutes, note: None, at: now }); }
+        }
         if s.sandbox && !s.sandbox_reviews.is_empty() {
             s.phase = "done".into();
             s.end_at = 0.0;
             s.paused_at = None;
             s.blocks.retain(|b| b.state != "current");
             self.save_session();
-            return;
+            return Ok(());
         }
         self.session = None;
         self.save_session();
+        Ok(())
     }
 
     /// Save the sandbox's reviews to the schedule, all of them or none, or discard them. The session, and with it the
@@ -404,7 +408,7 @@ mod tests {
         assert_eq!(c.store.get::<Topic>("topics", &first).unwrap().reviews.len(), 1);
         c.session_accept(None);
         assert_eq!(c.session.as_ref().unwrap().phase, "work");
-        c.session_end();
+        c.session_end().unwrap();
         assert!(c.session.is_none());
     }
 
@@ -415,7 +419,7 @@ mod tests {
         c.session_start("timed", Pool::Sandbox { ids: ids.clone() }, "Try".into(), None).unwrap();
         c.session_rate(Some(Rating::Solid), None, None).unwrap();
         assert!(c.store.all::<Topic>("topics").iter().all(|t| t.reviews.is_empty()));
-        c.session_end();
+        c.session_end().unwrap();
         assert_eq!(c.session.as_ref().unwrap().phase, "done");
         c.session_sandbox(true).unwrap();
         assert_eq!(c.store.all::<Topic>("topics").iter().filter(|t| !t.reviews.is_empty()).count(), 1);
@@ -446,7 +450,7 @@ mod tests {
         c.session_rate(Some(Rating::Solid), None, note()).unwrap();
         c.session_accept(Some(ids[1].clone()));
         c.session_rate(Some(Rating::Shaky), None, note()).unwrap();
-        c.session_end();
+        c.session_end().unwrap();
         c.store.cap_growth(Some(0));
         let r = c.session_sandbox(true);
         assert!(matches!(r, Err(ref m) if m.contains("could not be saved")), "{r:?}");
@@ -456,6 +460,22 @@ mod tests {
         c.session_sandbox(true).unwrap();
         assert!(c.session.is_none());
         assert_eq!(reviewed(&c), 2);
+
+        // Ending a session whose time on the current topic cannot be saved keeps the session, and that time.
+        let mut c = core_with_topics(3);
+        c.session_start("timed", Pool::Global, "All".into(), None).unwrap();
+        c.session_end_early();
+        c.session.as_mut().unwrap().work_ms = 120_000.0;
+        let spent = |c: &Core| c.store.all::<Topic>("topics").iter().map(|t| t.spent).sum::<f64>();
+        c.store.refuse_writes(true);
+        let r = c.session_end();
+        assert!(matches!(r, Err(ref m) if m.contains("could not be saved")), "{r:?}");
+        assert_eq!(c.session.as_ref().map(|s| (s.phase.as_str(), s.work_ms)), Some(("rate", 120_000.0)));
+        assert_eq!(spent(&c), 0.0);
+        c.store.refuse_writes(false);
+        c.session_end().unwrap();
+        assert!(c.session.is_none());
+        assert_eq!(spent(&c), 2.0);
     }
 
     #[test]

@@ -287,6 +287,12 @@ impl Store {
         let used: i64 = self.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
         self.conn.execute_batch(&format!("PRAGMA max_page_count = {}", pages.map_or(1073741823, |p| used + p))).unwrap();
     }
+
+    /// Tests: refuse every write (a stand-in for an I/O error) until called with `false`.
+    #[cfg(test)]
+    pub fn refuse_writes(&self, on: bool) {
+        self.conn.execute_batch(&format!("PRAGMA query_only = {on}")).unwrap();
+    }
 }
 
 #[cfg(test)]
