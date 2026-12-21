@@ -37,8 +37,8 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-20 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-20
-  session-end fix is on `main`. Nothing is waiting for approval or a Mac build. None of
+- 2026-12-21 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-21
+  session-end/sandbox fix is on `main`. Nothing is waiting for approval or a Mac build. None of
   the merged fixes changes Swift beyond the earlier PDFKit notes below.
 - 2026-12-20 **Running the engine tests on Linux.** `security-framework` links macOS-only CoreFoundation/Security
   symbols, so `cargo test` fails to link here. Collect the 28 missing names with
@@ -48,7 +48,8 @@ How to use it:
   `RUSTFLAGS="-L <scratchpad> -l static=macstubs" cargo test`. Nothing reaches the Keychain in tests. Never commit it.
   For a test that a write fails: `Store::cap_growth(Some(0))` only trips when the write needs new pages (a big new
   note); a small change to an existing row reuses freed pages and succeeds. `Store::refuse_writes(true)` (12-20,
-  `PRAGMA query_only`) fails every write.
+  `PRAGMA query_only`) fails every write. `Store::refuse_kv_delete(Some(key))` (12-21, a temp trigger) fails only
+  the deletion of one kv key, for testing a write dropped while the others in the same change are kept.
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
   lock the login keychain (`security lock-keychain`), relaunch, cancel the unlock prompt, then paste a new Gemini key:
@@ -58,7 +59,7 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17, 12-18, 12-19 and 12-20 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17, 12-18, 12-19, 12-20 and 12-21 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -76,10 +77,15 @@ How to use it:
    `delete_course`, `delete_doc` (`core.rs`), and `deleteTopics` in `commands.rs`. Move them to `try_tx` one per
    run and return the error. The deadline commands were done on 12-17, `reviewTopic` on 12-18, and the session's
    ratings (`sessionRate`, `sessionSkip`, the sandbox save) on 12-19, and `sessionEnd` on 12-20. Variants found on
-   12-17: commands whose single writes run outside any transaction, so a dropped write is never noticed. Next is
-   `save_session`, which writes the session itself with a lone `kv_set` (low: a dropped write only loses the
-   session's place after a relaunch; but after `sessionEnd` saved the time, a dropped "no session" write brings the
-   ended session back on relaunch, and ending it again records that topic's time twice).
+   12-17: commands whose single writes run outside any transaction, so a dropped write is never noticed.
+   `save_session` writes the session with a lone `kv_set`; since 12-21 `sessionEnd` and the sandbox save write the
+   end of the session in the same `try_tx` as the reviews. **Next is `session_rate`** (variant found 12-21, low):
+   the rating is committed in `try_tx`, then the session moves on with a separate `save_session`, so a dropped
+   session write leaves the saved session on that topic's "rate" phase; after a relaunch, rating it again records
+   the review twice. Fix: keep a clone of the session, move it on in memory, and write it (`kv_set`) in the same
+   `try_tx` as the review, restoring the clone on failure. `start_break` (pomodoro) calls `save_session`, which
+   emits before the commit, so split the write from the emit first. Other `save_session` calls only lose a
+   session's place after a relaunch; leave them.
    Then `override` (a manual due date or score, `Core::override_topic`), then
    `setSettings`/`setDayGoal`, `renameTopic`, `updateTopic`, `addTopic`, `createCourse`, `renameCourse` and
    `renameDoc`. The same pattern fits: `try_tx` around the write, return the error.
@@ -140,6 +146,22 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-21: Ending a session, or saving a sandbox, can no longer keep the time or the reviews while the session
+  comes back on relaunch to be counted again (`session_end` and `session_sandbox` in `session.rs`, behind
+  `sessionEnd` and `sessionSandbox`). Since 12-19/12-20 the reviews were saved in `try_tx`, but the session was
+  then dropped with a separate lone `kv_del("session")` whose failure was ignored, so on a full disk or an I/O
+  error the topic's time (or every sandbox review) was kept while the saved session survived: after a relaunch the
+  person sees the session again, ends or saves it again, and the minutes, the day's count and each sandbox review
+  are recorded twice, which skews the schedule. Now the deletion runs in the same `try_tx` as the reviews, so both
+  land or neither does; on failure the session stays open and the person is told "Ending the session could not be
+  saved (…)" or "The sandbox could not be saved (…)". A non-sandbox end with no unrated time now also reports a
+  failed deletion instead of ignoring it. No Swift change (the app already shows a command's error). The test
+  `ratings_that_cannot_be_saved_say_so_and_are_kept` gained two cases using a new test-only
+  `Store::refuse_kv_delete`; they fail on `main` (`session_end` returns `Ok` with the end dropped) and pass with
+  the fix. All 73 engine tests pass, clippy count unchanged (19), dependency audit clean (only RUSTSEC-2025-0007
+  for `ring`, informational and withdrawn). Differential review of the 12-20 commit: the only problem found is the
+  one fixed here.
 
 - 2026-12-20: Ending a session no longer loses the time on the current topic when it cannot be saved
   (`session_end` in `session.rs`, behind `sessionEnd`). Ending a session with more than 30 seconds of unrated work

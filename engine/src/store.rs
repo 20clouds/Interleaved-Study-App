@@ -293,6 +293,16 @@ impl Store {
     pub fn refuse_writes(&self, on: bool) {
         self.conn.execute_batch(&format!("PRAGMA query_only = {on}")).unwrap();
     }
+
+    /// Tests: fail only the deletion of kv key `k` (a write dropped while the others are kept), or stop with `None`.
+    #[cfg(test)]
+    pub fn refuse_kv_delete(&self, k: Option<&str>) {
+        self.conn.execute_batch("DROP TRIGGER IF EXISTS refuse_kv_delete").unwrap();
+        if let Some(k) = k {
+            let k = k.replace('\'', "''"); // a trigger cannot take parameters
+            self.conn.execute_batch(&format!("CREATE TEMP TRIGGER refuse_kv_delete BEFORE DELETE ON kv WHEN old.k = '{k}' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END")).unwrap();
+        }
+    }
 }
 
 #[cfg(test)]

@@ -329,9 +329,9 @@ impl Core {
         self.begin_topic(&id);
     }
 
-    /// End the session. Running work time is recorded (time only). Sandbox sessions wait for save/discard. Time the
-    /// database did not keep leaves the session running and says so, so ending it again saves the time instead of
-    /// losing it.
+    /// End the session. Running work time is recorded (time only). Sandbox sessions wait for save/discard. The time
+    /// and the end of the session are saved together: if the database keeps neither, the session stays open and says
+    /// so, and it can never keep the time but bring the ended session back on relaunch to be counted again.
     pub fn session_end(&mut self) -> Result<(), String> {
         let elapsed = self.elapsed_ms();
         let now = self.now();
@@ -341,34 +341,43 @@ impl Core {
             (Some(tid), true) if work_ms > 30000.0 => Some((tid.clone(), round1(work_ms / 60000.0))),
             _ => None,
         };
-        if let (Some((tid, minutes)), false) = (&unrated, s.sandbox) {
-            self.store.try_tx(|| self.review(tid, &ReviewInput { rating: None, quiz: None, minutes: *minutes, note: None, at: now }, true))
-                .map_err(|e| format!("The time on this topic could not be saved ({e}). The session was not ended; retry once there is free disk space."))?;
-        }
-        let s = self.session.as_mut().expect("session");
-        if let Some((tid, minutes)) = unrated {
-            if let Some(cur) = s.blocks.iter_mut().find(|b| b.state == "current") { cur.state = "skipped".into(); cur.minutes = minutes; }
-            if s.sandbox { s.sandbox_reviews.push(PendingReview { topic_id: tid, rating: None, quiz: None, minutes, note: None, at: now }); }
-        }
-        if s.sandbox && !s.sandbox_reviews.is_empty() {
-            s.phase = "done".into();
-            s.end_at = 0.0;
-            s.paused_at = None;
-            s.blocks.retain(|b| b.state != "current");
-            self.save_session();
-            return Ok(());
+        if !s.sandbox {
+            self.store.try_tx(|| {
+                if let Some((tid, minutes)) = &unrated {
+                    self.review(tid, &ReviewInput { rating: None, quiz: None, minutes: *minutes, note: None, at: now }, true);
+                }
+                self.store.kv_del("session");
+            }).map_err(|e| format!("Ending the session could not be saved ({e}). It is still open and its time was not recorded; retry once there is free disk space."))?;
+        } else {
+            let s = self.session.as_mut().expect("session");
+            if let Some((tid, minutes)) = unrated {
+                if let Some(cur) = s.blocks.iter_mut().find(|b| b.state == "current") { cur.state = "skipped".into(); cur.minutes = minutes; }
+                s.sandbox_reviews.push(PendingReview { topic_id: tid, rating: None, quiz: None, minutes, note: None, at: now });
+            }
+            if !s.sandbox_reviews.is_empty() {
+                s.phase = "done".into();
+                s.end_at = 0.0;
+                s.paused_at = None;
+                s.blocks.retain(|b| b.state != "current");
+                self.save_session();
+                return Ok(());
+            }
         }
         self.session = None;
         self.save_session();
         Ok(())
     }
 
-    /// Save the sandbox's reviews to the schedule, all of them or none, or discard them. The session, and with it the
-    /// reviews, is only dropped once they are saved, so a save that fails can be tried again.
+    /// Save the sandbox's reviews to the schedule, all of them or none, or discard them. The reviews and the end of
+    /// the session that holds them are saved together, so a save that fails can be tried again, and a saved sandbox
+    /// never comes back on relaunch to be saved a second time.
     pub fn session_sandbox(&mut self, save: bool) -> Result<(), String> {
         let Some(s) = &self.session else { return Ok(()) };
         if save {
-            self.store.try_tx(|| for r in &s.sandbox_reviews { self.review(&r.topic_id, &review_of(r), true) })
+            self.store.try_tx(|| {
+                for r in &s.sandbox_reviews { self.review(&r.topic_id, &review_of(r), true) }
+                self.store.kv_del("session");
+            })
                 .map_err(|e| format!("The sandbox could not be saved ({e}). Nothing was changed; retry once there is free disk space."))?;
         }
         self.session = None;
@@ -476,6 +485,33 @@ mod tests {
         c.session_end().unwrap();
         assert!(c.session.is_none());
         assert_eq!(spent(&c), 2.0);
+
+        // The time and the end of the session are kept together: an end that is dropped keeps the time back too, so
+        // the session cannot come back on relaunch and have its time recorded twice.
+        let mut c = core_with_topics(3);
+        c.session_start("timed", Pool::Global, "All".into(), None).unwrap();
+        c.session_end_early();
+        c.session.as_mut().unwrap().work_ms = 120_000.0;
+        c.store.refuse_kv_delete(Some("session"));
+        let r = c.session_end();
+        assert!(matches!(r, Err(ref m) if m.contains("could not be saved")), "{r:?}");
+        assert_eq!((spent(&c), c.session.is_some()), (0.0, true));
+        c.store.refuse_kv_delete(None);
+        c.session_end().unwrap();
+        assert_eq!((spent(&c), c.store.kv_get::<SessionState>("session").is_some()), (2.0, false));
+
+        // Likewise a saved sandbox: its reviews are kept only with the end of the session that holds them.
+        let mut c = core_with_topics(1);
+        let id = c.store.all::<Topic>("topics")[0].id.clone();
+        c.session_start("timed", Pool::Sandbox { ids: vec![id.clone()] }, "Try".into(), Some(id)).unwrap();
+        c.session_rate(Some(Rating::Solid), None, None).unwrap();
+        c.session_end().unwrap();
+        c.store.refuse_kv_delete(Some("session"));
+        assert!(c.session_sandbox(true).is_err());
+        assert_eq!((reviewed(&c), c.session.as_ref().map(|s| s.sandbox_reviews.len())), (0, Some(1)));
+        c.store.refuse_kv_delete(None);
+        c.session_sandbox(true).unwrap();
+        assert_eq!((reviewed(&c), c.store.kv_get::<SessionState>("session").is_some()), (1, false));
     }
 
     #[test]
