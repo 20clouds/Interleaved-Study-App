@@ -37,8 +37,8 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-21 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-21
-  session-end/sandbox fix is on `main`. Nothing is waiting for approval or a Mac build. None of
+- 2026-12-22 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-22
+  restore/provider-address fix is on `main`. Nothing is waiting for approval or a Mac build. None of
   the merged fixes changes Swift beyond the earlier PDFKit notes below.
 - 2026-12-20 **Running the engine tests on Linux.** `security-framework` links macOS-only CoreFoundation/Security
   symbols, so `cargo test` fails to link here. Collect the 28 missing names with
@@ -49,7 +49,9 @@ How to use it:
   For a test that a write fails: `Store::cap_growth(Some(0))` only trips when the write needs new pages (a big new
   note); a small change to an existing row reuses freed pages and succeeds. `Store::refuse_writes(true)` (12-20,
   `PRAGMA query_only`) fails every write. `Store::refuse_kv_delete(Some(key))` (12-21, a temp trigger) fails only
-  the deletion of one kv key, for testing a write dropped while the others in the same change are kept.
+  the deletion of one kv key, for testing a write dropped while the others in the same change are kept;
+  `Store::refuse_kv_overwrite(key)` (12-22) does the same for replacing one. To run a command that asks the person
+  something, set a host function as `a_restored_backup_never_chooses_where_keys_go` does (one per test process).
 - 2026-12-09 **Check the Keychain fix on a real Mac** (`engine/src/keys.rs`, not runnable here: the Keychain is
   macOS only, so it was built and tested on Linux without reaching it). Save two keys (say Gemini and GitHub), quit,
   lock the login keychain (`security lock-keychain`), relaunch, cancel the unlock prompt, then paste a new Gemini key:
@@ -59,7 +61,7 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17, 12-18, 12-19, 12-20 and 12-21 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17, 12-18, 12-19, 12-20, 12-21 and 12-22 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -69,6 +71,12 @@ How to use it:
 
 ## Next up
 
+0. **`setSettings` says "saved" when it was not, and that can send a key to an address the person removed** (found
+   12-22, variant of the 12-22 fix; do this first). `Core::save_settings` (`core.rs`) writes with a lone `kv_set`
+   whose failure is ignored. Someone who stops trusting a custom provider address and sets the official one back sees
+   it saved; if the write was dropped, the next launch reads the old address and sends the API key there. Make the
+   save return an error (`try_tx` around the `kv_set`), change the settings in memory only when it is kept, and
+   report it from `setSettings` and `routineCreateRepo` (`commands.rs`). `Core::new` can keep ignoring it.
 1. **`tx` callers other than the importer do not say when they were rolled back** (found 12-12, follow-up to the
    second 12-12 fix, low: needs a full disk or an I/O error). Since that fix every `Store::tx` is all or nothing,
    so the library can no longer be left half written. `importer::apply`, `jobs::read` (12-14),
@@ -86,8 +94,7 @@ How to use it:
    `try_tx` as the review, restoring the clone on failure. `start_break` (pomodoro) calls `save_session`, which
    emits before the commit, so split the write from the emit first. Other `save_session` calls only lose a
    session's place after a relaunch; leave them.
-   Then `override` (a manual due date or score, `Core::override_topic`), then
-   `setSettings`/`setDayGoal`, `renameTopic`, `updateTopic`, `addTopic`, `createCourse`, `renameCourse` and
+   Then `override` (a manual due date or score, `Core::override_topic`), then `setDayGoal`, `renameTopic`, `updateTopic`, `addTopic`, `createCourse`, `renameCourse` and
    `renameDoc`. The same pattern fits: `try_tx` around the write, return the error.
    Same bug in the other job handlers (found 12-16, variant analysis of the 12-16 fix): in `jobs.rs`, `dedupe`
    throws away `merge_topics`' result with `let _ =`, and `enrich` (`save_topic`) and `quiz`
@@ -146,6 +153,19 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-22: A restored backup can no longer leave its own provider address in the library, where the next launch
+  would send this Mac's API key to it (`importBackup` in `commands.rs`). `Store::restore` committed the backup's
+  settings as they were, and only then were this Mac's addresses put back, with a separate write whose failure is
+  ignored. If the app quit, or that write failed (a full disk is likely right after writing a whole library), a
+  backup made by someone else kept its `https` address on disk; it was never confirmed, and `merge_settings` accepts
+  any `https` address at launch. The settings are now worked out before the restore and stored by it, in its one
+  transaction, so the backup's address never reaches the disk. The later second write is gone. New test
+  `a_restored_backup_never_chooses_where_keys_go` runs the real command and then relaunches: on the old code the
+  Gemini address is `https://evil.example`, with the fix it is Google's; it also covers a backup with no settings or
+  a malformed `kv`. All 74 engine tests pass, clippy count unchanged (19), dependency audit clean (only
+  RUSTSEC-2025-0007 for `ring`, informational and withdrawn). No Swift change. Differential review of the 12-21
+  commit found no problem. Variant found: `setSettings`, now first in "Next up".
 
 - 2026-12-21: Ending a session, or saving a sandbox, can no longer keep the time or the reviews while the session
   comes back on relaunch to be counted again (`session_end` and `session_sandbox` in `session.rs`, behind

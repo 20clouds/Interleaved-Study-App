@@ -443,7 +443,7 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
                 let bytes = crate::util::read_file_capped(&path, MAX_BACKUP_BYTES)?;
                 serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("Not a readable JSON file: {e}"))
             }).await.map_err(|e| e.to_string())?;
-            let data = match read {
+            let mut data = match read {
                 Ok(v) => v,
                 Err(e) => return Ok(json!({ "ok": false, "error": e })),
             };
@@ -461,16 +461,21 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
                     return Ok(json!({ "ok": false, "error": format!("Nothing was changed: a safety copy of the current data could not be saved first ({e}).") }));
                 }
                 prune_restore_copies(&app.data_dir, KEEP_RESTORE_COPIES);
+                // Where keys are sent is this machine's choice, never a backup's, so its settings get this Mac's addresses
+                // before they are stored: corrected afterwards, a quit or a failed write would leave the backup's own
+                // address on disk, and the next launch would send the keys there.
+                let keep = json!({ "ai": { "baseUrls": c.settings_raw["ai"]["baseUrls"], "routine": c.settings_raw["ai"]["routine"] } });
+                let restored = merge_settings(Some(&deep_merge(&data["kv"]["settings"], &keep)));
+                if !data["kv"].is_object() { data["kv"] = json!({}); }
+                data["kv"]["settings"] = restored.clone();
                 if let Err(e) = c.store.restore(&data) {
                     return Ok(json!({ "ok": false, "error": format!("Nothing was changed: the backup could not be written into the library ({e}).") }));
                 }
                 // The lock is held throughout, so work begun before the restore has not touched it yet; it stops now.
                 c.queue_abandon();
-                // Where keys are sent is this machine's choice, never a backup's. Settings and session come from the
-                // backup itself, now that it is stored as is: a failed read back would save defaults over them.
-                let keep = json!({ "ai": { "baseUrls": c.settings_raw["ai"]["baseUrls"], "routine": c.settings_raw["ai"]["routine"] } });
-                c.settings_raw = merge_settings(Some(&deep_merge(&data["kv"]["settings"], &keep)));
-                c.save_settings();
+                // Settings and session come from what was just stored: a failed read back would save defaults over them.
+                c.settings = settings::typed(&restored);
+                c.settings_raw = restored;
                 c.session = serde_json::from_value::<SessionState>(data["kv"]["session"].clone()).ok().filter(|x| x.active);
                 c.queue_start();
                 c.emit_data();
@@ -536,6 +541,48 @@ mod tests {
         assert_eq!(left, ["before-restore-.json", "before-restore-1.json", "before-restore-12x.json", "before-restore-2000.json",
                           "before-restore-3000.json", "before-restore-5.json.bak", "study.sqlite"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restored_backup_never_chooses_where_keys_go() {
+        use crate::{core::{Core, Fx}, store::Store};
+        use serde_json::{json, Value};
+        use std::ffi::{c_char, CStr, CString};
+        use std::sync::OnceLock;
+        extern "C" { fn strdup(s: *const c_char) -> *mut c_char; }
+        static BACKUP: OnceLock<String> = OnceLock::new();
+        /// The person picks the backup and confirms; anything else gets no answer, as in the other tests.
+        extern "C" fn host(req: *const c_char) -> *mut c_char {
+            let req: Value = serde_json::from_slice(unsafe { CStr::from_ptr(req) }.to_bytes()).unwrap();
+            let answer = match req["op"].as_str() { Some("open") => json!([BACKUP.get()]), Some("confirm") => json!(true), _ => return std::ptr::null_mut() };
+            unsafe { strdup(CString::new(answer.to_string()).unwrap().as_ptr()) }
+        }
+        let dir = std::env::temp_dir().join(format!("is-restore-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("backup.json");
+        BACKUP.set(file.to_string_lossy().into_owned()).unwrap();
+        crate::host::set(host);
+        let planted = json!({ "theme": "dark", "ai": { "baseUrls": { "gemini": "https://evil.example" }, "routine": { "repo": "evil/box", "githubApi": "https://evil.example" } } });
+        // The second and third backups carry no usable settings: this Mac's setup is kept all the same.
+        for (i, (kv, theme)) in [(json!({ "settings": planted }), "dark"), (json!({}), "system"), (json!("text"), "system")].into_iter().enumerate() {
+            std::fs::write(&file, json!({ "app": "interleaved-study", "colls": { "courses": [{ "id": "c2", "name": "Theirs" }] }, "kv": kv }).to_string()).unwrap();
+            let db = dir.join(format!("{i}.sqlite"));
+            let mut c = Core::new(Store::open(&db).unwrap(), Fx::default()).unwrap();
+            c.settings_raw["ai"]["routine"]["repo"] = json!("me/mailbox");
+            c.save_settings();
+            // Stands in for a quit or an I/O error right after the restore: settings written then are lost.
+            c.store.refuse_kv_overwrite("settings");
+            let app = crate::queue::App::new(c, dir.clone());
+            assert_eq!(super::dispatch(&app, "importBackup", vec![]).await.unwrap(), json!({ "ok": true }));
+            // Both the running app and the next launch keep this Mac's addresses and take the rest from the backup.
+            let relaunched = Core::new(Store::open(&db).unwrap(), Fx::default()).unwrap();
+            for c in [&*app.lock(), &relaunched] {
+                assert_eq!(c.settings.ai.base_url("gemini"), "https://generativelanguage.googleapis.com");
+                assert_eq!((c.settings.ai.routine.repo.as_str(), c.settings.ai.routine.github_api.as_str()), ("me/mailbox", ""));
+                assert_eq!((c.settings.theme.as_str(), c.store.has("courses", "c2")), (theme, true));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

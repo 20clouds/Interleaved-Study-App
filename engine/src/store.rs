@@ -294,6 +294,13 @@ impl Store {
         self.conn.execute_batch(&format!("PRAGMA query_only = {on}")).unwrap();
     }
 
+    /// Tests: fail every write that replaces the stored value of kv key `k`; a first insert still works.
+    #[cfg(test)]
+    pub fn refuse_kv_overwrite(&self, k: &str) {
+        let k = k.replace('\'', "''"); // a trigger cannot take parameters
+        self.conn.execute_batch(&format!("CREATE TEMP TRIGGER refuse_kv_overwrite BEFORE UPDATE ON kv WHEN old.k = '{k}' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END")).unwrap();
+    }
+
     /// Tests: fail only the deletion of kv key `k` (a write dropped while the others are kept), or stop with `None`.
     #[cfg(test)]
     pub fn refuse_kv_delete(&self, k: Option<&str>) {
