@@ -96,20 +96,25 @@ impl Core {
         let session = store.kv_try::<SessionState>("session")?.filter(|s| s.active);
         let user_paused = store.kv_get::<bool>("queuePaused").unwrap_or(false);
         let rate_limit = if user_paused { store.kv_get::<RateLimitInfo>("rateLimit") } else { None };
-        let mut c = Core {
+        store.kv_set("settings", &raw);
+        Ok(Core {
             store, settings_raw: raw, settings: typed, secrets: HashMap::new(), session, fx, last_sheet: None,
             q: QueueState { user_paused, rate_limit, ..Default::default() },
-        };
-        c.save_settings();
-        Ok(c)
+        })
     }
 
     pub fn now(&self) -> f64 { now_ms() }
     pub fn emit_data(&self) { (self.fx.emit)("data", Value::Null) }
 
-    pub fn save_settings(&mut self) {
-        self.settings = settings::typed(&self.settings_raw);
-        self.store.kv_set("settings", &self.settings_raw);
+    /// Merge `patch` into the settings. They change only once they are stored: a provider address the person replaced
+    /// must not look gone while the next launch would read it back and send the API key there.
+    pub fn change_settings(&mut self, patch: &Value) -> Result<(), String> {
+        let raw = settings::merge_settings(Some(&settings::deep_merge(&self.settings_raw, patch)));
+        self.store.try_tx(|| self.store.kv_set("settings", &raw))
+            .map_err(|e| format!("The settings could not be saved ({e}). The previous ones are still in use; retry once there is free disk space."))?;
+        self.settings = settings::typed(&raw);
+        self.settings_raw = raw;
+        Ok(())
     }
 
     pub fn secret(&self, name: &str) -> Option<&str> {

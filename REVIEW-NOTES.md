@@ -37,8 +37,8 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-22 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-22
-  restore/provider-address fix is on `main`. Nothing is waiting for approval or a Mac build. None of
+- 2026-12-23 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-23
+  unsaved-settings fix is on `main`. Nothing is waiting for approval or a Mac build. None of
   the merged fixes changes Swift beyond the earlier PDFKit notes below.
 - 2026-12-20 **Running the engine tests on Linux.** `security-framework` links macOS-only CoreFoundation/Security
   symbols, so `cargo test` fails to link here. Collect the 28 missing names with
@@ -61,7 +61,7 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17, 12-18, 12-19, 12-20, 12-21 and 12-22 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17, 12-18, 12-19, 12-20, 12-21, 12-22 and 12-23 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -71,12 +71,12 @@ How to use it:
 
 ## Next up
 
-0. **`setSettings` says "saved" when it was not, and that can send a key to an address the person removed** (found
-   12-22, variant of the 12-22 fix; do this first). `Core::save_settings` (`core.rs`) writes with a lone `kv_set`
-   whose failure is ignored. Someone who stops trusting a custom provider address and sets the official one back sees
-   it saved; if the write was dropped, the next launch reads the old address and sends the API key there. Make the
-   save return an error (`try_tx` around the `kv_set`), change the settings in memory only when it is kept, and
-   report it from `setSettings` and `routineCreateRepo` (`commands.rs`). `Core::new` can keep ignoring it.
+0. **Pausing the AI queue is not kept when the write fails** (found 12-23, variant of the 12-23 fix; do this first).
+   `Core::queue_pause` (`queue.rs`) sets `user_paused` in memory and writes `queuePaused` with a lone `kv_set` whose
+   failure is ignored. The queue looks paused, but the next launch starts it again and sends lesson text and spends
+   tokens. Pause in memory either way (stopping is the safe side) and return the error from the pause command so the
+   person knows it will not last. The same lone write follows a rate limit and a refused key in `queue.rs`; those
+   have no one to answer and only cost one more refused request, so leave them.
 1. **`tx` callers other than the importer do not say when they were rolled back** (found 12-12, follow-up to the
    second 12-12 fix, low: needs a full disk or an I/O error). Since that fix every `Store::tx` is all or nothing,
    so the library can no longer be left half written. `importer::apply`, `jobs::read` (12-14),
@@ -147,12 +147,30 @@ How to use it:
    12-11, low). `Core::add_job` reads `jobSeq` and only loses strict ordering (lowest). Wider still: `Store::all`,
    `rows` and `has` also turn errors into "missing"; look at callers that write after such a read.
 
+12. **A Settings field keeps showing text that was refused** (found 12-23, low, Swift, not run). `TextSetting` in
+   `SettingsView.swift` resets its text only when the saved value changes, so after a refused or unsaved base URL the
+   error is shown but the field still holds the typed address, not the one in use, until it is edited or reopened.
+   Needs a Mac to build and check.
+
 ## Not checked yet
 
 - **Swift build.** The review environment is Linux with no Swift toolchain, so Swift changes cannot be compiled
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-23: Settings that could not be saved are no longer reported as saved (`setSettings` and `routineCreateRepo`
+  in `commands.rs`). The write's failure was ignored, so someone who stopped trusting a custom provider address and
+  set the official one back saw it saved, while the next launch read the old address from disk and sent the API key
+  there. `Core::change_settings` (`core.rs`) now stores the merged settings in `try_tx` first and changes them in
+  memory only when they were kept; otherwise the person gets an error saying the previous ones are still in use. It
+  replaces `save_settings`, which is gone. If a mailbox was created but its name could not be saved, the error says
+  so, and creating it again reuses that repository. New test
+  `settings_that_cannot_be_saved_say_so_and_change_nothing` fails when the write's result is ignored and passes with
+  the fix; the `routineCreateRepo` error path has no test (it needs GitHub). All 75 engine tests pass, clippy count
+  unchanged (19), dependency audit clean (only RUSTSEC-2025-0007 for `ring`, informational and withdrawn). No Swift
+  change. Differential review of the 12-22 commit found no problem. Variant found: `queue_pause`, now first in
+  "Next up".
 
 - 2026-12-22: A restored backup can no longer leave its own provider address in the library, where the next launch
   would send this Mac's API key to it (`importBackup` in `commands.rs`). `Store::restore` committed the backup's

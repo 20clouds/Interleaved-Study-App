@@ -81,8 +81,7 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
             }
             let out = {
                 let mut c = app.lock();
-                c.settings_raw = merge_settings(Some(&deep_merge(&c.settings_raw, &patch)));
-                c.save_settings();
+                c.change_settings(&patch)?;
                 c.settings_raw.clone()
             };
             app.kick();
@@ -151,8 +150,10 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
                 Ok(repo) => {
                     let out = {
                         let mut c = app.lock();
-                        c.settings_raw = merge_settings(Some(&deep_merge(&c.settings_raw, &json!({ "ai": { "routine": { "repo": repo } } }))));
-                        c.save_settings();
+                        // Creating it again after this error finds the same repository and uses it.
+                        if let Err(e) = c.change_settings(&json!({ "ai": { "routine": { "repo": repo } } })) {
+                            return Ok(json!({ "ok": false, "error": format!("The mailbox {repo} is on GitHub, but the app is not using it yet. {e}") }));
+                        }
                         c.settings_raw.clone()
                     };
                     app.kick();
@@ -568,8 +569,7 @@ mod tests {
             std::fs::write(&file, json!({ "app": "interleaved-study", "colls": { "courses": [{ "id": "c2", "name": "Theirs" }] }, "kv": kv }).to_string()).unwrap();
             let db = dir.join(format!("{i}.sqlite"));
             let mut c = Core::new(Store::open(&db).unwrap(), Fx::default()).unwrap();
-            c.settings_raw["ai"]["routine"]["repo"] = json!("me/mailbox");
-            c.save_settings();
+            c.change_settings(&json!({ "ai": { "routine": { "repo": "me/mailbox" } } })).unwrap();
             // Stands in for a quit or an I/O error right after the restore: settings written then are lost.
             c.store.refuse_kv_overwrite("settings");
             let app = crate::queue::App::new(c, dir.clone());
@@ -582,6 +582,31 @@ mod tests {
                 assert_eq!((c.settings.theme.as_str(), c.store.has("courses", "c2")), (theme, true));
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settings_that_cannot_be_saved_say_so_and_change_nothing() {
+        use crate::{core::{Core, Fx}, store::Store};
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("is-settings-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || Core::new(Store::open(&dir.join("t.sqlite")).unwrap(), Fx::default()).unwrap();
+        let mut c = open();
+        c.change_settings(&json!({ "ai": { "baseUrls": { "gemini": "https://proxy.example" } } })).unwrap();
+        let app = crate::queue::App::new(c, dir.clone());
+        // The person goes back to the official address, which needs no confirmation.
+        let official = "https://generativelanguage.googleapis.com";
+        let patch = vec![json!({ "theme": "dark", "ai": { "baseUrls": { "gemini": official } } })];
+        let in_use = |c: &Core| (c.settings.ai.base_url("gemini"), c.settings.theme.clone(), c.settings_raw["ai"]["baseUrls"]["gemini"].clone());
+        app.lock().store.refuse_writes(true);
+        let r = super::dispatch(&app, "setSettings", patch.clone()).await;
+        assert!(matches!(r, Err(ref m) if m.contains("could not be saved")), "{r:?}");
+        // What the running app uses is what the next launch will read.
+        for c in [&*app.lock(), &open()] { assert_eq!(in_use(c), ("https://proxy.example".into(), "system".into(), json!("https://proxy.example"))); }
+        app.lock().store.refuse_writes(false);
+        assert_eq!(super::dispatch(&app, "setSettings", patch).await.unwrap()["theme"], "dark");
+        for c in [&*app.lock(), &open()] { assert_eq!(in_use(c), (official.into(), "dark".into(), json!(official))); }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
