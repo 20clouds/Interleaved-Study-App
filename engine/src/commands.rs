@@ -274,7 +274,11 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
             app.kick();
             not_queued.map_or(DONE, Err)
         }
-        "pauseQueue" => { app.lock().queue_pause(); app.kick(); DONE }
+        "pauseQueue" => {
+            let saved = app.lock().queue_pause();
+            app.kick();
+            saved.and(DONE)
+        }
         "resumeQueue" => { app.lock().queue_resume(); app.kick(); DONE }
         "queueStatus" => val(app.lock().queue_status()),
         "retryJob" => {
@@ -607,6 +611,27 @@ mod tests {
         app.lock().store.refuse_writes(false);
         assert_eq!(super::dispatch(&app, "setSettings", patch).await.unwrap()["theme"], "dark");
         for c in [&*app.lock(), &open()] { assert_eq!(in_use(c), (official.into(), "dark".into(), json!(official))); }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_pause_that_cannot_be_saved_says_so_and_still_pauses() {
+        use crate::{core::{Core, Fx}, store::Store};
+        let dir = std::env::temp_dir().join(format!("is-pause-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || Core::new(Store::open(&dir.join("t.sqlite")).unwrap(), Fx::default()).unwrap();
+        let app = crate::queue::App::new(open(), dir.clone());
+        app.lock().store.refuse_writes(true);
+        let r = super::dispatch(&app, "pauseQueue", vec![]).await;
+        assert!(matches!(r, Err(ref m) if m.contains("could not be saved")), "{r:?}");
+        assert!(app.lock().q.user_paused, "stopping is the safe side");
+        assert!(!open().q.user_paused, "the next launch starts it again, as the error says");
+        app.lock().store.refuse_writes(false);
+        // What the error tells the person to do.
+        super::dispatch(&app, "resumeQueue", vec![]).await.unwrap();
+        assert!(!app.lock().q.user_paused);
+        super::dispatch(&app, "pauseQueue", vec![]).await.unwrap();
+        assert!(app.lock().q.user_paused && open().q.user_paused);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

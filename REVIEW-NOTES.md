@@ -37,8 +37,8 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-23 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-23
-  unsaved-settings fix is on `main`. Nothing is waiting for approval or a Mac build. None of
+- 2026-12-24 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-24
+  unsaved-pause fix is on `main`. Nothing is waiting for approval or a Mac build. None of
   the merged fixes changes Swift beyond the earlier PDFKit notes below.
 - 2026-12-20 **Running the engine tests on Linux.** `security-framework` links macOS-only CoreFoundation/Security
   symbols, so `cargo test` fails to link here. Collect the 28 missing names with
@@ -61,7 +61,7 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17, 12-18, 12-19, 12-20, 12-21, 12-22 and 12-23 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17, 12-18, 12-19, 12-20, 12-21, 12-22, 12-23 and 12-24 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -71,12 +71,17 @@ How to use it:
 
 ## Next up
 
-0. **Pausing the AI queue is not kept when the write fails** (found 12-23, variant of the 12-23 fix; do this first).
-   `Core::queue_pause` (`queue.rs`) sets `user_paused` in memory and writes `queuePaused` with a lone `kv_set` whose
-   failure is ignored. The queue looks paused, but the next launch starts it again and sends lesson text and spends
-   tokens. Pause in memory either way (stopping is the safe side) and return the error from the pause command so the
-   person knows it will not last. The same lone write follows a rate limit and a refused key in `queue.rs`; those
-   have no one to answer and only cost one more refused request, so leave them.
+0. **Cancelling AI requests reports success when the write fails** (found 12-24 by reading, variant of the 12-24 fix,
+   not reproduced; do this first). `Core::queue_cancel` (`queue.rs`) deletes each job with a lone `store.del` whose
+   failure is ignored. The request in flight stops, but the job's row stays: `next_step` picks it up again, now or at
+   the next launch, and sends the lesson text the person was told is cancelled. `cancelAi` (`commands.rs`) calls it,
+   then `cancel_organize`, whose `tx` hides a rollback too. Suggested: in `cancelAi` run the deletions and
+   `cancel_organize` in one `try_tx` and return the error; still stop the requests in flight either way (the safe
+   side). Its other caller deletes a document. `queue_discard` (`discardJob`) has the same lone delete, but only for
+   a failed job, which never runs by itself (lower).
+   Also seen: `routine::note_fire` ignores a failed `routineFires` write, so after a relaunch the hourly limit
+   forgets that fire (low: Claude enforces its own limit). After a rate limit or a refused key, `finish` stores the
+   pause with a lone write; there is no one to answer and it costs one more refused request, so leave it.
 1. **`tx` callers other than the importer do not say when they were rolled back** (found 12-12, follow-up to the
    second 12-12 fix, low: needs a full disk or an I/O error). Since that fix every `Store::tx` is all or nothing,
    so the library can no longer be left half written. `importer::apply`, `jobs::read` (12-14),
@@ -159,6 +164,17 @@ How to use it:
 
 ## Done
 
+- 2026-12-24: Pausing the AI queue now says when the pause could not be saved (`Core::queue_pause` in `queue.rs`,
+  behind `pauseQueue`). The write's failure was ignored, so on a full disk or an I/O error the queue looked paused,
+  while the next launch read "not paused", started it again, and sent lesson text to the AI provider and spent
+  tokens. It still pauses at once in memory (stopping is the safe side) and now returns an error saying the pause
+  will not last and what to do. The app already shows a command's error as a toast, so no Swift change. New test
+  `a_pause_that_cannot_be_saved_says_so_and_still_pauses` fails when the write's result is ignored and passes with
+  the fix; it also follows the error's advice and checks the pause then survives a relaunch. All 76 engine tests
+  pass, clippy count unchanged (19), dependency audit clean (only RUSTSEC-2025-0007 for `ring`, informational and
+  withdrawn). Differential review of the 12-23 commit found no problem. Variant found: `cancelAi`, now first in
+  "Next up".
+
 - 2026-12-23: Settings that could not be saved are no longer reported as saved (`setSettings` and `routineCreateRepo`
   in `commands.rs`). The write's failure was ignored, so someone who stopped trusting a custom provider address and
   set the official one back saw it saved, while the next launch read the old address from disk and sent the API key
@@ -169,8 +185,7 @@ How to use it:
   `settings_that_cannot_be_saved_say_so_and_change_nothing` fails when the write's result is ignored and passes with
   the fix; the `routineCreateRepo` error path has no test (it needs GitHub). All 75 engine tests pass, clippy count
   unchanged (19), dependency audit clean (only RUSTSEC-2025-0007 for `ring`, informational and withdrawn). No Swift
-  change. Differential review of the 12-22 commit found no problem. Variant found: `queue_pause`, now first in
-  "Next up".
+  change. Differential review of the 12-22 commit found no problem. Variant found: `queue_pause`, fixed on 12-24.
 
 - 2026-12-22: A restored backup can no longer leave its own provider address in the library, where the next launch
   would send this Mac's API key to it (`importBackup` in `commands.rs`). `Store::restore` committed the backup's

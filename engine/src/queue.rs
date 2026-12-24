@@ -110,9 +110,12 @@ impl Core {
         }
     }
 
-    pub fn queue_pause(&mut self) {
+    /// Pauses at once even when that cannot be stored, but then says so: the next launch would start the queue again,
+    /// sending lesson text the person had stopped.
+    pub fn queue_pause(&mut self) -> Result<(), String> {
         self.q.user_paused = true;
-        self.store.kv_set("queuePaused", &true);
+        self.store.try_tx(|| self.store.kv_set("queuePaused", &true))
+            .map_err(|e| format!("The AI is paused for now, but that could not be saved ({e}), so it will start again when the app reopens. Once there is free disk space, resume and pause it again."))
     }
 
     pub fn queue_resume(&mut self) {
