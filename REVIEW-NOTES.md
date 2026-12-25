@@ -37,9 +37,12 @@ How to use it:
 - 2026-12-02 **Low priority, debug only.** The dev bridge has no limit on concurrent connections. Each stalled
   connection is now dropped after 30 seconds, so this matters much less. Only worth fixing alongside other
   bridge work.
-- 2026-12-24 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-24
-  unsaved-pause fix is on `main`. Nothing is waiting for approval or a Mac build. None of
+- 2026-12-25 **Branch state.** Since 12-15 each run's fix is fast-forwarded straight onto `main`; the 12-25
+  unsaved-cancel fix is on `main`. Nothing is waiting for approval or a Mac build. None of
   the merged fixes changes Swift beyond the earlier PDFKit notes below.
+- 2026-12-25 **Checking that a new test fails on the old code.** `git archive` gives files the commit's date, so with
+  a shared `CARGO_TARGET_DIR` cargo sees nothing to rebuild and runs the new code's test binary: the test "passes" on
+  the old code. `touch` the extracted sources first.
 - 2026-12-20 **Running the engine tests on Linux.** `security-framework` links macOS-only CoreFoundation/Security
   symbols, so `cargo test` fails to link here. Collect the 28 missing names with
   `RUSTFLAGS="-C link-arg=-Wl,--error-limit=0" cargo test --no-run 2>&1 | grep -o "undefined symbol: [A-Za-z_0-9]*"`,
@@ -61,7 +64,7 @@ How to use it:
   from the review environment even though the OSV service and `cargo-audit` do not. A short script that reads
   `engine/Cargo.lock` and checks each crate's version against the `patched`/`unaffected` ranges in
   `crates/<name>/*.md` is enough; after the 12-06 upgrade it reports nothing. Run it at the start of each run:
-  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17, 12-18, 12-19, 12-20, 12-21, 12-22, 12-23 and 12-24 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
+  advisories appear every week. Clean on 12-10, 12-11, twice on 12-12, on 12-13, 12-14, 12-15, 12-16, 12-17, 12-18, 12-19, 12-20, 12-21, 12-22, 12-23, 12-24 and 12-25 (51 of the 208 locked crates have advisory files). The Semgrep rule registry (semgrep.dev) is blocked, so `semgrep --config p/...`
   does not work here.
 - 2026-12-06 **calamine 0.39 needs Rust 1.89 or newer** to build. The Mac's toolchain must be at least that.
 - 2026-12-05 **Review tooling.** The Trail of Bits skills repo has no `fix-review` skill any more;
@@ -71,14 +74,15 @@ How to use it:
 
 ## Next up
 
-0. **Cancelling AI requests reports success when the write fails** (found 12-24 by reading, variant of the 12-24 fix,
-   not reproduced; do this first). `Core::queue_cancel` (`queue.rs`) deletes each job with a lone `store.del` whose
-   failure is ignored. The request in flight stops, but the job's row stays: `next_step` picks it up again, now or at
-   the next launch, and sends the lesson text the person was told is cancelled. `cancelAi` (`commands.rs`) calls it,
-   then `cancel_organize`, whose `tx` hides a rollback too. Suggested: in `cancelAi` run the deletions and
-   `cancel_organize` in one `try_tx` and return the error; still stop the requests in flight either way (the safe
-   side). Its other caller deletes a document. `queue_discard` (`discardJob`) has the same lone delete, but only for
-   a failed job, which never runs by itself (lower).
+0. **Deleting a lesson or course whose deletion cannot be saved says nothing** (12-25, variant analysis of the 12-25
+   fix, by reading, not reproduced; do this first). `delete_doc` (behind `deleteDoc`) and `delete_course` still use
+   `tx`, so the lesson text the person deleted can stay on disk while the app says it is gone. Since 12-25 a
+   `deleteDoc` whose *cancel* fails reports it and deletes nothing, but if the cancel is saved and the delete is not,
+   nothing is said. `deleteCourse` never calls `queue_cancel`: a request in flight for one of its lessons runs to
+   the end. Suggested: `try_tx`, return the error, and cancel the course's jobs first.
+   Lower, same family: `queue_discard` (`discardJob`) ignores a failed delete, but a failed job never runs by
+   itself. `queue_resume` ignores a failed `queuePaused` write, so the queue is paused again at the next launch
+   (safe side).
    Also seen: `routine::note_fire` ignores a failed `routineFires` write, so after a relaunch the hourly limit
    forgets that fire (low: Claude enforces its own limit). After a rate limit or a refused key, `finish` stores the
    pause with a lone write; there is no one to answer and it costs one more refused request, so leave it.
@@ -86,7 +90,7 @@ How to use it:
    second 12-12 fix, low: needs a full disk or an I/O error). Since that fix every `Store::tx` is all or nothing,
    so the library can no longer be left half written. `importer::apply`, `jobs::read` (12-14),
    `Core::enqueue_organize` (12-15) and `jobs::organize` (12-16) now use `try_tx` and say so. The others still
-   report success for changes that were not kept: `cancel_organize`, `Core::merge_topics`, `split_topic`,
+   report success for changes that were not kept: `Core::merge_topics`, `split_topic`,
    `delete_course`, `delete_doc` (`core.rs`), and `deleteTopics` in `commands.rs`. Move them to `try_tx` one per
    run and return the error. The deadline commands were done on 12-17, `reviewTopic` on 12-18, and the session's
    ratings (`sessionRate`, `sessionSkip`, the sandbox save) on 12-19, and `sessionEnd` on 12-20. Variants found on
@@ -163,6 +167,21 @@ How to use it:
   there. Keep Swift edits small and plain, and say in the commit that they were not built.
 
 ## Done
+
+- 2026-12-25: Cancelling AI requests now says when the cancel could not be saved, and nothing more is sent
+  (`Core::queue_cancel` in `queue.rs`, behind `cancelAi` and `deleteDoc`). Each job was removed with a lone delete
+  whose failure was ignored, so on a full disk or an I/O error the app said "AI requests cancelled" while the jobs
+  stayed queued and the queue went on to send that lesson text to the AI provider. Now the jobs and their lessons'
+  status change in one `try_tx`. On failure the request in flight still stops, the AI is paused, and the person is
+  told to cancel again; `deleteDoc` then deletes nothing. `finish` used to delete a stopped job that was still
+  stored, which after such a failure would have taken one window out of a lesson that could then never finish; it now
+  goes back in the queue. The rule "a lesson that loses one window loses the rest" moved from `cancelAi` into
+  `queue_cancel`, which also stops `cancelAi` counting a job twice when its delete failed. New test
+  `a_cancel_that_cannot_be_saved_says_so_and_sends_nothing_more` fails on the old code (`cancelAi` answers `Ok(3)`)
+  and when only the `finish` change is undone, and passes with the fix. All 77 engine tests pass, no new clippy
+  warnings, dependency audit clean (only RUSTSEC-2025-0007 for `ring`, informational and withdrawn). No Swift change:
+  the app shows the error as a toast, except where a closing quiz or deadline sheet cancels quietly; there the Queue
+  page shows the pause. Differential review of the 12-24 commit found no problem.
 
 - 2026-12-24: Pausing the AI queue now says when the pause could not be saved (`Core::queue_pause` in `queue.rs`,
   behind `pauseQueue`). The write's failure was ignored, so on a full disk or an I/O error the queue looked paused,

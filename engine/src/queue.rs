@@ -140,23 +140,33 @@ impl Core {
         self.store.put("jobs", &j);
     }
 
-    /// Stop the queued or running jobs that match. The request in flight is stopped at once and anything waiting
-    /// for a result gets a "Cancelled" error. Returns the cancelled jobs.
-    pub fn queue_cancel(&mut self, matches: impl Fn(&Job) -> bool) -> Vec<Job> {
-        let mut out = vec![];
-        for j in self.store.all::<Job>("jobs") {
-            if (j.status != "queued" && j.status != "running") || !matches(&j) { continue }
-            self.store.del("jobs", &j.id);
+    /// Stop the queued or running jobs that match and return how many. The request in flight is stopped at once and
+    /// anything waiting for a result gets a "Cancelled" error. Half an organize run is no use, so a lesson that loses
+    /// one window loses the rest and goes back to where it was. `Err` means the jobs could not be removed: they are
+    /// all still queued, so the AI is paused, or it would go on to send what the person just cancelled.
+    pub fn queue_cancel(&mut self, matches: impl Fn(&Job) -> bool) -> Result<usize, String> {
+        let organizing = |j: &Job| j.kind == "organize" || j.kind == "read";
+        let live: Vec<Job> = self.store.all::<Job>("jobs").into_iter().filter(|j| j.status == "queued" || j.status == "running").collect();
+        let docs: HashSet<String> = live.iter().filter(|j| organizing(j) && matches(j)).filter_map(|j| j.doc_id.clone()).collect();
+        let out: Vec<Job> = live.into_iter().filter(|j| matches(j) || (organizing(j) && j.doc_id.as_ref().is_some_and(|d| docs.contains(d)))).collect();
+        for j in &out {
             if let Some(w) = self.q.waiters.remove(&j.id) { let _ = w.send(Err("Cancelled".into())); }
             if let Some(r) = self.q.running.iter().find(|r| r.job.id == j.id) { r.cancel.cancel(); }
-            out.push(j);
+        }
+        let saved = self.store.try_tx(|| {
+            for j in &out { self.store.del("jobs", &j.id); }
+            for id in &docs { self.cancel_organize(id); }
+        });
+        if let Err(e) = saved {
+            let lasts = if self.queue_pause().is_ok() { "" } else { " until the app reopens" };
+            return Err(format!("The AI requests could not be cancelled ({e}). The AI is paused{lasts}, so nothing more is sent; cancel again once there is free disk space."));
         }
         // Nothing left to do: a backoff wait for a cancelled job no longer applies.
         if !self.store.all::<Job>("jobs").iter().any(|j| j.status == "queued" || j.status == "running") {
             self.q.paused_until = None;
             if !self.q.user_paused { self.q.pause_reason = None; }
         }
-        out
+        Ok(out.len())
     }
 
     /// Stop everything the queue holds in memory once its jobs were replaced wholesale (a backup restore): the request
@@ -325,11 +335,8 @@ fn finish(app: &AppRef, job: Job, res: Result<Value, QErr>) {
         }
         // Cancelled, or its lesson was deleted meanwhile: the job is gone and must not come back.
         Err(_) if !exists => { if let Some(w) = c.q.waiters.remove(&job.id) { let _ = w.send(Err("Cancelled".into())); } }
-        Err(QErr::Cancelled) => {
-            c.store.del("jobs", &job.id);
-            if let Some(w) = c.q.waiters.remove(&job.id) { let _ = w.send(Err("Cancelled".into())); }
-        }
-        Err(QErr::Paused) => requeue(&c, job.attempts, job.next_at, job.error.clone()),
+        // Stopped, but its removal could not be saved: it stays with the rest of its lesson, to be cancelled again.
+        Err(QErr::Cancelled | QErr::Paused) => requeue(&c, job.attempts, job.next_at, job.error.clone()),
         Err(QErr::RateLimit { msg, retry_after }) => {
             // Nothing is lost: the job goes back exactly as it was (no attempt used), finished work stays stored or
             // cached, and anything waiting for a result keeps waiting until Continue.
@@ -466,5 +473,49 @@ async fn request(app: &AppRef, cancel: &CancellationToken, system: &str, prompt:
                 else { QErr::Fatal(e.message()) }
             }
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{commands::dispatch, core::{Fx, NewJob}, store::Store};
+
+    #[tokio::test]
+    async fn a_cancel_that_cannot_be_saved_says_so_and_sends_nothing_more() {
+        let dir = std::env::temp_dir().join(format!("is-cancel-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || Core::new(Store::open(&dir.join("t.sqlite")).unwrap(), Fx::default()).unwrap();
+        let c = open();
+        c.store.put("docs", &Doc { id: "d1".into(), status: "queued".into(), windows: 2, ..Default::default() });
+        for _ in 0..2 {
+            c.create_job(NewJob { kind: "organize", doc_id: Some("d1".into()), topic_id: None, label: "Organize".into(), payload: json!({}), est_tokens: 1.0 });
+        }
+        let app = App::new(c, dir.clone());
+        let (job, cancel) = (app.lock().store.all::<Job>("jobs").remove(0), CancellationToken::new());
+        let mut waiter = {
+            let mut c = app.lock();
+            c.q.running.push(RunningJob { job: job.clone(), cancel: cancel.clone() });
+            c.enqueue_wait(&job)
+        };
+        app.lock().store.refuse_writes(true);
+        for (method, arg) in [("cancelAi", json!({ "jobId": job.id })), ("deleteDoc", json!("d1"))] {
+            let r = dispatch(&app, method, vec![arg]).await;
+            assert!(matches!(r, Err(ref m) if m.contains("could not be cancelled") && m.contains("until the app reopens")), "{method}: {r:?}");
+        }
+        assert!(cancel.is_cancelled() && waiter.try_recv().unwrap().is_err(), "the request in flight stops anyway");
+        assert!(matches!(next_step(&mut app.lock()), Step::Wait(None)) && app.lock().q.user_paused, "nothing else is sent");
+        // The stopped window stays with its lesson even when writes work again by then: without it the lesson would
+        // never finish.
+        app.lock().store.refuse_writes(false);
+        finish(&app, job.clone(), Err(QErr::Cancelled));
+        let jobs = open().store.all::<Job>("jobs");
+        assert!(jobs.len() == 2 && jobs.iter().all(|j| j.status == "queued"), "{jobs:?}");
+        assert_eq!(open().store.get::<Doc>("docs", "d1").unwrap().status, "queued");
+        // What the error tells the person to do: cancelling one window again takes the whole lesson.
+        assert_eq!(dispatch(&app, "cancelAi", vec![json!({ "jobId": job.id })]).await, Ok(json!(2)));
+        assert!(open().store.all::<Job>("jobs").is_empty());
+        assert_eq!(open().store.get::<Doc>("docs", "d1").unwrap().status, "awaiting");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -217,11 +217,11 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
         "deleteDoc" => {
             let id = s(a, 0);
             let mut c = app.lock();
-            c.queue_cancel(|j| j.doc_id.as_deref() == Some(id.as_str()));
-            c.delete_doc(&id);
+            let cancelled = c.queue_cancel(|j| j.doc_id.as_deref() == Some(id.as_str()));
+            if cancelled.is_ok() { c.delete_doc(&id); }
             c.emit_data();
             c.emit_status();
-            DONE
+            cancelled.and(DONE)
         }
         "historyCount" => Ok(json!(app.lock().history_count(&s(a, 0)))),
         "reorganize" => { { let c = app.lock(); c.enqueue_organize(&s(a, 0), true)?; c.emit_data(); } app.kick(); DONE }
@@ -299,22 +299,15 @@ pub async fn dispatch(app: &AppRef, method: &str, a: Vec<Value>) -> Result<Value
             let t = obj(a, 0);
             let g = |k: &str| t.get(k).and_then(|x| x.as_str()).map(|x| x.to_string());
             let (job_id, kind, topic_id, doc_id) = (g("jobId"), g("kind"), g("topicId"), g("docId"));
-            let n = {
+            let hit = |want: &Option<String>, have: Option<&str>| want.as_deref().is_none_or(|w| have == Some(w));
+            let cancelled = {
                 let mut c = app.lock();
-                let hit = |want: &Option<String>, have: Option<&str>| want.as_deref().is_none_or(|w| have == Some(w));
-                let mut cancelled = c.queue_cancel(|j| hit(&job_id, Some(&j.id)) && hit(&kind, Some(&j.kind)) && hit(&topic_id, j.topic_id.as_deref()) && hit(&doc_id, j.doc_id.as_deref()));
-                // Half an organize run is no use: a lesson that lost one window loses the rest and goes back to where it was.
-                let docs: std::collections::HashSet<String> = cancelled.iter().filter(|j| j.kind == "organize" || j.kind == "read").filter_map(|j| j.doc_id.clone()).collect();
-                if !docs.is_empty() {
-                    let more = c.queue_cancel(|j| (j.kind == "organize" || j.kind == "read") && j.doc_id.as_ref().is_some_and(|d| docs.contains(d)));
-                    cancelled.extend(more);
-                }
-                for id in &docs { c.cancel_organize(id); }
+                let n = c.queue_cancel(|j| hit(&job_id, Some(&j.id)) && hit(&kind, Some(&j.kind)) && hit(&topic_id, j.topic_id.as_deref()) && hit(&doc_id, j.doc_id.as_deref()));
                 c.emit_data();
-                cancelled.len()
+                n
             };
             app.kick();
-            Ok(json!(n))
+            cancelled.map(|n| json!(n))
         }
 
         // ---------- quizzes ----------
